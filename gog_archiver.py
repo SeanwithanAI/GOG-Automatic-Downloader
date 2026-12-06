@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2026-12-05-mk4"
+VERSION = "2026-12-05-mk5"
 
 CONFIG_DIR = os.environ.get("GOGA_CONFIG", "/config")
 STAGING_DIR = os.environ.get("GOGA_STAGING", "/staging")
@@ -327,6 +327,7 @@ def login_with(pasted):
     if not code:
         raise AuthError("No login code found in what you pasted")
     token_request({"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT_URI})
+    set_auth("ok")
     log("Signed in to GOG")
 
 
@@ -338,6 +339,50 @@ def get_token():
         if t.get("expires_at", 0) - 300 < time.time():
             t = token_request({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]})
         return t["access_token"]
+
+
+auth_status = {"state": "unknown", "at": 0, "msg": ""}
+
+
+def set_auth(state, msg=""):
+    auth_status.update(state=state, at=time.time(), msg=msg)
+
+
+def check_gog_auth():
+    """Ask GOG whether the saved sign-in still works. States: ok, expired, missing, unreachable."""
+    if not signed_in():
+        set_auth("missing")
+        return "missing"
+    try:
+        data = http_json(EMBED + "/userData.json", get_token(), retries=2) or {}
+        if data.get("isLoggedIn") is False:
+            raise AuthError("GOG says you're signed out")
+        set_auth("ok")
+    except AuthError as e:
+        if auth_status.get("state") != "expired":
+            log("GOG sign-in expired or was revoked (%s). Sign in again under GOG account." % e)
+        set_auth("expired", str(e))
+    except Exception as e:
+        set_auth("unreachable", str(e))
+    return auth_status["state"]
+
+
+def auth_monitor():
+    while True:
+        try:
+            if not sync_lock.locked():
+                check_gog_auth()
+        except Exception as e:
+            log("Sign-in check error: %s" % e)
+        time.sleep(30 * 60)
+
+
+def set_result(level, summary):
+    """level: ok, warn or bad. Shown on the status card until the next run."""
+    with file_lock:
+        st = get_state()
+        st["last_result"] = {"level": level, "summary": summary, "when": now_str()}
+        save_json(STATE_FILE, st)
 
 
 def signed_in():
@@ -981,6 +1026,7 @@ def process_game(product, settings, force=False):
         year = g.get("year_override") or g["year"]
     g = update_game(gid, title=title, slug=product.get("slug", ""), year=g["year"], error="")
     archives = dict(g.get("archives") or {})
+    made = 0
 
     keys = [k for k, _, _ in PLATFORMS if settings["platforms"].get(k)]
     if settings["include_extras"]:
@@ -995,6 +1041,26 @@ def process_game(product, settings, force=False):
         final = os.path.join(ARCHIVE_DIR, name)
         prev = archives.get(key) or {}
         old_path = os.path.join(ARCHIVE_DIR, prev.get("file", "")) if prev.get("file") else ""
+
+        if not force and not prev and os.path.exists(final):
+            # The app's records were lost (e.g. config wiped) but the 7z is already here: keep it.
+            try:
+                has_notes = NOTES_NAME in archive_listing(final)
+            except Exception:
+                has_notes = None
+            if has_notes is not None:
+                archives[key] = {"file": name, "sig": sig, "updated": "found", "size": os.path.getsize(final),
+                                 "notes": NOTES_VERSION if has_notes else 0}
+                update_game(gid, archives=archives)
+                log("  %s: found %s already in the games folder, kept it (no download)" % (LABEL[key], name))
+                continue
+            log("  %s: %s is in the folder but can't be read, so it will be replaced" % (LABEL[key], name))
+
+        if (not force and prev.get("sig") == sig and old_path and os.path.exists(old_path)
+                and prev.get("size") and os.path.getsize(old_path) != prev["size"]):
+            log("  %s: %s changed size on disk (damaged or incomplete?), downloading it again"
+                % (LABEL[key], prev["file"]))
+            prev = dict(prev, sig="")
 
         if not force and prev.get("sig") == sig and old_path and os.path.exists(old_path):
             if prev["file"] != name:  # title or year changed: just rename
@@ -1022,10 +1088,12 @@ def process_game(product, settings, force=False):
             archives[key] = {"file": name, "sig": sig, "updated": datetime.now().strftime("%Y-%m-%d"),
                              "size": os.path.getsize(final), "notes": NOTES_VERSION}
             update_game(gid, archives=archives)
+            made += 1
             log("  Saved " + name)
         finally:
             shutil.rmtree(work, ignore_errors=True)
     shutil.rmtree(os.path.join(STAGING_DIR, gid), ignore_errors=True)
+    return made
 
 
 def run_sync(only=None, force=False):
@@ -1038,10 +1106,15 @@ def run_sync(only=None, force=False):
         if probs:
             for pr in probs:
                 log("NOT SYNCING: " + pr)
+            set_result("bad", "Didn't run: a folder problem (see the red box)")
             return
         clean_leftovers()
         settings = get_settings()
-        status.update(state="running", game="Reading your GOG library", file="", done=0, total=0)
+        status.update(state="running", game="Checking your GOG sign-in", file="", done=0, total=0)
+        auth = check_gog_auth()
+        if auth in ("expired", "missing"):
+            raise AuthError("not signed in to GOG" if auth == "missing" else auth_status.get("msg") or "sign-in expired")
+        status.update(game="Reading your GOG library")
         log("Sync started" + (" (re-downloading one game)" if force else " (one game)" if only else ""))
         library = fetch_library()
         if only:
@@ -1055,21 +1128,27 @@ def run_sync(only=None, force=False):
         status.update(games_total=len(library), games_done=0)
         log("Library has %d game(s)" % len(library))
         failures = 0
+        updated = 0
+        outcome = None
         for p in library:
             if stop_flag.is_set():
                 log("Stopped by user")
+                outcome = ("warn", "Stopped by you")
                 break
             log(p.get("title", str(p["id"])))
             try:
-                process_game(p, settings, force)
+                if process_game(p, settings, force):
+                    updated += 1
             except InterruptedError:
                 log("Stopped by user")
+                outcome = ("warn", "Stopped by you")
                 break
             except AuthError:
                 raise
             except DiskFullError as e:
                 update_game(p["id"], error="Disk full; nothing was kept. It will be retried next sync.")
                 log("  STOPPED: %s. Partial files were removed. Free up space, then sync again." % e)
+                outcome = ("bad", "Stopped: disk full. Free up space and sync again.")
                 break
             except SpaceError as e:
                 failures += 1
@@ -1088,10 +1167,21 @@ def run_sync(only=None, force=False):
             st["last_sync"] = now_str()
             save_json(STATE_FILE, st)
         log("Sync finished" + (" with %d error(s)" % failures if failures else ""))
+        done_txt = ("%d game%s updated" % (updated, "" if updated == 1 else "s")) if updated else "nothing new"
+        if outcome:
+            set_result(outcome[0], outcome[1] + " · " + done_txt)
+        elif failures:
+            set_result("warn", "%d game%s had a problem (see Errors in the Library) · %s"
+                       % (failures, "" if failures == 1 else "s", done_txt))
+        else:
+            set_result("ok", "OK · " + done_txt)
     except AuthError as e:
-        log("Sign-in problem: %s. Sign in again from the web page." % e)
+        set_auth("expired", str(e)) if signed_in() else set_auth("missing")
+        log("Sign-in problem: %s. Sign in again under GOG account." % e)
+        set_result("bad", "Didn't run: GOG sign-in " + ("expired" if signed_in() else "missing") + ". Sign in again under GOG account.")
     except Exception as e:
         log("Sync failed: %s" % e)
+        set_result("bad", "Failed: " + str(e)[:160])
         traceback.print_exc()
     finally:
         try:
@@ -1221,7 +1311,7 @@ button:active{transform:translateY(1px)}
 .sm{padding:6px 11px;font-size:13px;border-radius:9px}
 .block{width:100%}
 button[disabled]{opacity:.45;cursor:not-allowed;box-shadow:none}
-button svg{width:16px;height:16px}
+button svg,.btn svg{width:16px;height:16px;flex:none}
 /* inputs */
 input[type=text],input[type=password],input[type=number],input[type=search],select{
   font:inherit;color:var(--text);background:var(--bg2);border:1px solid var(--line);border-radius:10px;
@@ -1298,6 +1388,12 @@ details[open]>summary::before{transform:rotate(45deg)}
 ol.steps{margin:6px 0 14px;padding-left:20px;color:var(--dim)}ol.steps li{margin:4px 0}
 .status-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--oksoft);color:var(--ok);font-weight:600;font-size:14px}
 .status-row .dot{background:var(--ok)}
+.status-row.bad{background:var(--badsoft);color:var(--bad)}.status-row.bad .dot{background:var(--bad)}
+.status-row.warn{background:rgba(245,177,76,.13);color:var(--warn)}.status-row.warn .dot{background:var(--warn)}
+.result{display:inline-flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;font-weight:600;border-radius:999px;padding:4px 12px 4px 5px}
+.result::first-letter{}
+.result.ok{background:var(--oksoft);color:var(--ok)}.result.warn{background:rgba(245,177,76,.13);color:var(--warn)}.result.bad{background:var(--badsoft);color:var(--bad)}
+.result{text-indent:0}.result>span{font-weight:500}
 /* auth */
 .auth{min-height:100vh;display:grid;place-items:center;padding:24px}
 .auth .card{width:100%;max-width:400px;padding:30px}
@@ -1406,6 +1502,11 @@ def render_home(msg=""):
                    + "".join("<li>" + esc(p) + "</li>" for p in probs)
                    + "</ul><p>Fix it in Apps › Installed › gog-automatic-downloader › Edit, then Save. "
                      "Nothing is downloaded until this message is gone.</p></div></div>")
+    if auth_status["state"] == "expired" or (auth_status["state"] == "missing" and games):
+        out.append("<div class='alert bad' style='margin-bottom:20px'>" + ICONS["warn"] + "<div><b>"
+                   + ("GOG sign-in expired" if auth_status["state"] == "expired" else "Not signed in to GOG")
+                   + "</b><p>Nothing can be downloaded until you sign in again under <b>GOG account</b>. "
+                     "Your settings and 7z files are fine.</p></div></div>")
     out.append("<div class=layout><div class=col>")
 
     # hero / status
@@ -1414,7 +1515,11 @@ def render_home(msg=""):
     out.append(
         "<section class='card hero'><div class=head><div style='min-width:0;flex:1'>"
         "<div class=sub>Status</div><div class=now id=now>All caught up</div>"
-        "<div class=file id=file data-idle='" + esc(idle_line) + "'>" + esc(idle_line) + "</div></div>"
+        "<div class=file id=file data-idle='" + esc(idle_line) + "'>" + esc(idle_line) + "</div>"
+        + (lambda r: ("<div class='result " + esc(r.get("level", "ok")) + "'>"
+                      + {"ok": "✓", "warn": "!", "bad": "✕"}.get(r.get("level"), "")
+                      + "<span>Last run " + esc(r.get("when", "")) + ": " + esc(r.get("summary", "")) + "</span></div>")
+           if r else "")(st.get("last_result")) + "</div>"
         "<form method=post action=sync><button class=primary id=runbtn" + (" disabled" if probs else "") + ">"
         + ICONS["sync"] + "Sync now</button></form>"
         "<form method=post action=stop><button class=danger id=stopbtn hidden>" + ICONS["stop"] + "Stop</button></form></div>"
@@ -1475,11 +1580,18 @@ def render_home(msg=""):
     out.append("</div><div class=col>")
 
     # GOG account
-    if signed_in():
-        gog = ("<div class=status-row><i class=dot></i>Signed in to GOG</div>"
-               "<form method=post action=gog-logout style='margin-top:12px'><button class='ghost sm'>Sign out of GOG</button></form>")
+    a_state = auth_status["state"]
+    checked = ("checked " + datetime.fromtimestamp(auth_status["at"]).strftime("%I:%M %p").lstrip("0")) if auth_status["at"] else ""
+    if signed_in() and a_state != "expired":
+        row = {"ok": ("", "Signed in to GOG"), "unknown": ("", "Signed in to GOG (checking…)"),
+               "unreachable": ("warn", "Couldn't reach GOG to check the sign-in. Will retry.")}.get(a_state, ("", "Signed in to GOG"))
+        gog = ("<div class='status-row " + row[0] + "'><i class=dot></i>" + row[1] + "</div>"
+               + ("<p class=sub style='margin:6px 2px 0'>Sign-in " + checked + "</p>" if checked else "")
+               + "<form method=post action=gog-logout style='margin-top:12px'><button class='ghost sm'>Sign out of GOG</button></form>")
     else:
-        gog = ("<ol class=steps><li>Open the GOG sign-in and sign in.</li><li>You'll land on a mostly blank GOG page.</li>"
+        gog = (("<div class='status-row bad' style='margin-bottom:10px'><i class=dot></i>Sign-in expired. Sign in again:</div>"
+                if a_state == "expired" else "")
+               + "<ol class=steps><li>Open the GOG sign-in and sign in.</li><li>You'll land on a mostly blank GOG page.</li>"
                "<li>Copy that page's full address and paste it below.</li></ol>"
                "<a class='btn primary block' href='" + esc(LOGIN_URL) + "' target=_blank rel=noopener>" + ICONS["link"] + "Open GOG sign-in</a>"
                "<form method=post action=gog-login><label class=field>Address of the blank GOG page"
@@ -1699,6 +1811,7 @@ class Handler(BaseHTTPRequestHandler):
                 with file_lock:
                     if os.path.exists(TOKEN_FILE):
                         os.remove(TOKEN_FILE)
+                set_auth("missing")
                 log("Signed out of GOG")
             elif path == "/settings":
                 s = get_settings()
@@ -1747,6 +1860,7 @@ def main():
     for pr in folder_problems():
         log("WARNING: " + pr + " Syncing is paused until this is fixed.")
     threading.Thread(target=scheduler, daemon=True).start()
+    threading.Thread(target=auth_monitor, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

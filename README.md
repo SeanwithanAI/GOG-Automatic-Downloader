@@ -6,7 +6,7 @@
 
 **Automatic, self-hosted backups of your GOG library as clean 7z files, on TrueNAS or Docker**
 
-![Version](https://img.shields.io/badge/version-2026--12--05%20mk4-a96cf0)
+![Version](https://img.shields.io/badge/version-2026--12--05%20mk5-a96cf0)
 ![Python](https://img.shields.io/badge/python-3.13%20·%20stdlib%20only-3776AB)
 ![TrueNAS SCALE](https://img.shields.io/badge/TrueNAS%20SCALE-24.10%2B-0095D5)
 ![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fseanwithanai%2Fgog--automatic--downloader-2496ED)
@@ -51,7 +51,9 @@ It's a single Python file using only the Python standard library, plus 7-Zip. It
 - **Install and save-file notes in every 7z.** Each archive contains `README - Install and saves.txt`: the files in it, step-by-step install instructions for that platform (including the Linux commands and what to try if an installer won't start), how to install DLC, and where the game keeps its save files. Save locations come from [PCGamingWiki](https://www.pcgamingwiki.com) when it has them; otherwise the notes list the usual places and link to the game's page. Linux installers are stored ready to run.
 - **Add notes without downloading again.** **Add notes to existing 7z files** puts the notes into archives made before this feature, without re-downloading anything. **Re-download** (⤓ on a game) fetches a fresh copy of one game and rebuilds its 7z files.
 - **Extras (optional).** Soundtracks, manuals and wallpapers go in a separate `Extras` 7z.
-- **Only what changed.** Each archive remembers a fingerprint of GOG's file list (names, versions, sizes). When a game is patched, only the affected platform is downloaded and packed again.
+- **Only what changed.** Each archive remembers a fingerprint of GOG's file list (names, versions, sizes). When a game is patched, only the affected platform is downloaded and packed again; the old 7z is replaced only after the new one is complete and checked.
+- **Never downloads what you already have.** If the app's records are lost (for example the config folder was wiped), 7z files already in the games folder are recognized by name and kept instead of being downloaded again. A 7z whose size changed on disk (damaged or cut short) is downloaded again automatically.
+- **Tells you when something's wrong.** The GOG sign-in is checked every 30 minutes and before every sync. If it has expired or been revoked, a red **GOG sign-in expired** banner appears. The status card always shows how the last run went, for example ✓ *OK · 3 games updated* or ✕ *Didn't run: GOG sign-in expired*.
 - **Fix the year.** GOG sometimes lists a re-release year. Type the right one in the Library table and the existing 7z files are renamed immediately.
 - **Keep or replace old versions.** Replaced by default, or the last old copy of each 7z is kept in `_Previous/` (only one per game, so they can't pile up).
 - **Daily schedule.** Pick the hour. You can also sync everything, or a single game, with one click.
@@ -174,6 +176,7 @@ Snapshot the **`config`** dataset: it holds your settings, the web account, the 
 | A game says **failed its check** | The new 7z was damaged, so it was deleted. It's retried next sync; if it keeps happening, check the pool's health in **Storage**. |
 | A Linux `.sh` installer says **Permission denied** | Run `chmod +x "<installer>.sh"` first, or start it with `bash "<installer>.sh"`. The game's `README - Install and saves.txt` has the exact commands, plus how to unpack the game without the installer. |
 | Forgot the page's username or password | **Edit** the app, add `GOGA_RESET_LOGIN: "<today's date>"` under `environment:`, **Save**, then open the page and create a new account. Nothing else is lost. |
+| Red **GOG sign-in expired** banner | GOG ended the saved sign-in (password change, signed out everywhere, or it simply expired). Sign in again under **GOG account**. Nothing else is lost. |
 | **Too many wrong tries** | Wait 15 minutes, or restart the app. |
 | Won't start: **Permission denied** in the log | The datasets need the **Apps** preset, or the `apps` user with Modify access. |
 | **Sign-in problem** in the log | Click **Sign out**, then sign in again. Paste the GOG address right away, because the code expires within minutes. |
@@ -197,6 +200,7 @@ docs/                logo and README screenshots
 
 | Version | Notes |
 |---|---|
+| **2026-12-05 mk5** | **Knows when something's wrong.** The GOG sign-in is checked every 30 minutes and before each sync, with a red banner and a clear **GOG account** message when it has expired. The status card shows the result of the last run. 7z files already in the games folder are recognized and kept if the app's records are lost, so nothing is downloaded twice, and a 7z that changed size on disk is downloaded again. Fixed the oversized icon on the **Open GOG sign-in** button. |
 | **2026-12-05 mk4** | **Install and save-file notes.** Every new 7z includes `README - Install and saves.txt` with the files, install steps for its platform (Linux commands and fallbacks included), DLC steps and the game's save-file locations from PCGamingWiki. **Add notes to existing 7z files** updates older archives without downloading anything again, and a **Re-download** button rebuilds one game from scratch. Linux `.sh` installers are now saved ready to run (previously they needed `chmod +x`). New setting: **Look up save locations**. |
 | **2026-12-05 mk3** | **New look.** Redesigned dashboard: a top bar with live status, a status card with progress and stats (games, 7z files, archived size, free space), a searchable library with filters for Archived, Pending and Errors, settings with toggle switches, and a refreshed sign-in page. Follows your device's light or dark mode, and is laid out for phones. The page refreshes itself when a sync finishes. |
 | **2026-12-05 mk2** | **Safety checks.** Syncing pauses with a clear red message if the games, config or staging folder isn't really connected to your NAS (for example a volume line missing `:/archive`) or can't be written to, so files never end up hidden inside the app. Room check before every download, a free-space reserve you choose (20 GB by default), a clean stop when a disk fills up, no partial files left behind after failures or restarts, a check of every new 7z, and only one old copy per game in `_Previous`. The status card shows free space out of total. |
