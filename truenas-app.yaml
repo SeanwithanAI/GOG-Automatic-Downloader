@@ -3,12 +3,13 @@
 # Existing app: Apps -> Installed -> gog-automatic-downloader -> Edit -> replace the YAML with this file.
 #
 # Updates: when a new version is released, TrueNAS shows "Update available" on the app.
-# Click it, then Update. Your settings, GOG sign-in and 7z files are never touched.
+# Click it, then Update. Your settings, sign-ins and 7z files are never touched.
 # Update right away (without waiting for the badge): Apps -> Configuration -> Manage Container Images
 #   -> Pull Image -> ghcr.io/seanwithanai/gog-automatic-downloader (tag: latest), then Stop and Start the app.
 #
-# Before installing: create the three datasets below with the "Apps" dataset preset,
-# and change GOGA_PASSWORD. To use other datasets, change the LEFT side of each "volumes" line only.
+# Before installing: create the datasets below with the "Apps" dataset preset.
+# To use other datasets, change the LEFT side of each "volumes" line only.
+# First visit: the page asks you to create your username and password.
 services:
   gog-automatic-downloader:
     image: ghcr.io/seanwithanai/gog-automatic-downloader:latest   # ready-made image, rebuilt on every release
@@ -18,7 +19,8 @@ services:
       - "8765:8765"                    # open http://<truenas-ip>:8765
     environment:
       TZ: America/Chicago              # the daily sync runs at the hour you pick, in this time zone
-      GOGA_PASSWORD: "change-this-password"   # password for the web page (any username)
+      # GOGA_RESET_LOGIN: "2026-12-05"   # forgot the password? uncomment, set any new value, Save,
+      #                                  # then open the page to create a new account
     volumes:
       # <dataset path on TrueNAS>:<path inside the app>   (no spaces)
       - /mnt/Storage/Configs/GOG-Automatic-Downloader/config:/config     # settings, GOG sign-in, log

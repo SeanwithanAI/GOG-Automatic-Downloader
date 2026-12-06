@@ -9,10 +9,12 @@ Naming:  <Title> (<Year>).7z            Windows build
 Standard library only. Needs the 7z command (7zip package) on the PATH.
 """
 import hashlib
+import hmac
 import html
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -23,15 +25,20 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2026-12-05"
+VERSION = "2026-12-05-mk1"
 
 CONFIG_DIR = os.environ.get("GOGA_CONFIG", "/config")
 STAGING_DIR = os.environ.get("GOGA_STAGING", "/staging")
 ARCHIVE_DIR = os.environ.get("GOGA_ARCHIVE", "/archive")
 PORT = int(os.environ.get("GOGA_PORT", "8765"))
-PASSWORD = os.environ.get("GOGA_PASSWORD", "")
+COOKIE_SECURE = os.environ.get("GOGA_COOKIE_SECURE", "0") == "1"
+# Any new value (e.g. today's date) resets the web account once; leaving it set is harmless.
+RESET_LOGIN = os.environ.get("GOGA_RESET_LOGIN", "").strip()
+SESSION_DAYS = 30
+COOKIE_NAME = "gad_session"
 
 # Overridable only for testing against a mock server.
 EMBED = os.environ.get("GOGA_EMBED_URL", "https://embed.gog.com")
@@ -67,6 +74,7 @@ SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
 TOKEN_FILE = os.path.join(CONFIG_DIR, "token.json")
 LOG_FILE = os.path.join(CONFIG_DIR, "gog-archiver.log")
+AUTH_FILE = os.path.join(CONFIG_DIR, "auth.json")
 
 file_lock = threading.RLock()
 sync_lock = threading.Lock()
@@ -129,6 +137,87 @@ def get_state():
     s = load_json(STATE_FILE, {"games": {}, "last_sync": "", "last_scheduled": ""})
     s.setdefault("games", {})
     return s
+
+
+# ----------------------------------------------------------------- web sign-in
+# One account for the web page. Passwords are hashed with scrypt; sessions are random
+# tokens kept as SHA-256 hashes in auth.json, so a stolen auth.json can't be used to sign in.
+login_failures = {}
+
+
+def _pw_hash(password, salt):
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1, dklen=32).hex()
+
+
+def get_auth():
+    return load_json(AUTH_FILE, {})
+
+
+def has_account():
+    return bool(get_auth().get("username"))
+
+
+def set_account(username, password):
+    with file_lock:
+        a = get_auth()
+        salt = os.urandom(16)
+        a.update(username=username.strip(), salt=salt.hex(), hash=_pw_hash(password, salt), sessions={})
+        if RESET_LOGIN:
+            a["reset_used"] = RESET_LOGIN
+        save_json(AUTH_FILE, a)
+
+
+def check_login(username, password):
+    a = get_auth()
+    if not a.get("username"):
+        return False
+    good_pw = hmac.compare_digest(_pw_hash(password, bytes.fromhex(a["salt"])), a["hash"])
+    good_user = hmac.compare_digest(username.strip().lower(), a["username"].lower())
+    return good_pw and good_user
+
+
+def _tok_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_session():
+    token = secrets.token_urlsafe(32)
+    with file_lock:
+        a = get_auth()
+        now = time.time()
+        sessions = {k: v for k, v in (a.get("sessions") or {}).items() if v > now}
+        sessions[_tok_hash(token)] = now + SESSION_DAYS * 86400
+        a["sessions"] = sessions
+        save_json(AUTH_FILE, a)
+    return token
+
+
+def session_valid(token):
+    if not token:
+        return False
+    exp = (get_auth().get("sessions") or {}).get(_tok_hash(token))
+    return bool(exp and exp > time.time())
+
+
+def end_session(token):
+    with file_lock:
+        a = get_auth()
+        (a.get("sessions") or {}).pop(_tok_hash(token or ""), None)
+        save_json(AUTH_FILE, a)
+
+
+def too_many_failures(ip):
+    now = time.time()
+    recent = [t for t in login_failures.get(ip, []) if now - t < 900]
+    login_failures[ip] = recent
+    return len(recent) >= 5
+
+
+def check_new_password(pw, confirm):
+    if len(pw) < 8:
+        raise ValueError("Use at least 8 characters for the password.")
+    if pw != confirm:
+        raise ValueError("The two passwords don't match.")
 
 
 def update_game(gid, **fields):
@@ -615,6 +704,9 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1p
 th{color:var(--dim);font-weight:500;font-size:13px}
 .chip{display:inline-block;background:#111318;border:1px solid var(--line);border-radius:999px;padding:1px 8px;margin:2px;font-size:12px}
 pre{background:#0e1014;border-radius:8px;padding:10px;max-height:320px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:0}
+.auth{max-width:400px;width:100%;margin:6vh auto 0}.auth label{display:block}.auth input{margin-top:4px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+details summary{cursor:pointer;color:var(--dim);margin:8px 0}
 .year{width:76px!important;padding:4px 6px!important}
 form.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
 ol{padding-left:20px}
@@ -635,12 +727,12 @@ setInterval(poll,2000);poll();
 """
 
 
-def page(body):
+def page(body, poll=True):
     return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>GOG Automatic Downloader</title><link rel=icon href='favicon.svg'><style>" + CSS + "</style></head><body>"
             "<header>" + LOGO + "<h1>GOG Automatic Downloader</h1><small>" + VERSION.replace("-mk", " mk") + "</small></header><main>"
-            + body + "</main><script>" + JS + "</script></body></html>")
+            + body + "</main>" + ("<script>" + JS + "</script>" if poll else "") + "</body></html>")
 
 
 def esc(s):
@@ -673,13 +765,13 @@ def render_home(msg=""):
 
     # account
     if signed_in():
-        acct = ("<p class=ok>Signed in to GOG.</p><form method=post action=logout>"
+        acct = ("<p class=ok>Signed in to GOG.</p><form method=post action=gog-logout>"
                 "<button class='ghost small'>Sign out</button></form>")
     else:
         acct = ("<ol><li><a class=btn href='" + esc(LOGIN_URL) + "' target=_blank rel=noopener>Open GOG sign-in</a></li>"
                 "<li>Sign in. You will land on a mostly blank GOG page.</li>"
                 "<li>Copy that page's full address from the address bar and paste it here:</li></ol>"
-                "<form method=post action=login><input type=text name=url placeholder='https://embed.gog.com/on_login_success?origin=client&amp;code=...' required>"
+                "<form method=post action=gog-login><input type=text name=url placeholder='https://embed.gog.com/on_login_success?origin=client&amp;code=...' required>"
                 "<p><button>Finish sign-in</button></p></form>")
     parts.append("<section class=card><h2>GOG account</h2>" + acct + "</section>")
 
@@ -726,7 +818,42 @@ def render_home(msg=""):
            if rows else "<p class=dim>Run a sync to load your library.</p>") + "</section>")
 
     parts.append("<section class=card><h2>Log</h2><pre id=log></pre></section>")
+
+    # web page account
+    parts.append(
+        "<section class=card><div class=row><h2 style='margin:0'>Account</h2>"
+        "<form method=post action=logout class=inline><button class='ghost small'>Sign out</button></form></div>"
+        "<p class=dim>Signed in as <b>" + esc(get_auth().get("username")) + "</b>.</p>"
+        "<details><summary>Change username or password</summary>"
+        "<form method=post action=account class=grid2>"
+        "<label>Username<input type=text name=username value='" + esc(get_auth().get("username")) + "' required autocomplete=username></label>"
+        "<label>Current password<input type=password name=current required autocomplete=current-password></label>"
+        "<label>New password<input type=password name=password minlength=8 required autocomplete=new-password></label>"
+        "<label>New password again<input type=password name=confirm minlength=8 required autocomplete=new-password></label>"
+        "<p><button>Save</button></p></form>"
+        "<p class=dim>Saving signs out every other device.</p></details></section>")
     return page("".join(parts))
+
+
+def render_auth(mode, msg=""):
+    err = "<p class=bad>" + esc(msg) + "</p>" if msg else ""
+    if mode == "setup":
+        body = ("<section class='card auth'><h2>Welcome</h2>"
+                "<p class=dim>Create the account you'll use to sign in to this page. "
+                "This only appears once, the first time it's opened.</p>" + err +
+                "<form method=post action=setup>"
+                "<label>Username<input type=text name=username required autofocus autocomplete=username></label>"
+                "<label>Password<input type=password name=password minlength=8 required autocomplete=new-password></label>"
+                "<label>Password again<input type=password name=confirm minlength=8 required autocomplete=new-password></label>"
+                "<p><button>Create account</button></p></form>"
+                "<p class=dim>At least 8 characters. Forgot it later? See Troubleshooting in the README.</p></section>")
+    else:
+        body = ("<section class='card auth'><h2>Sign in</h2>" + err +
+                "<form method=post action=login>"
+                "<label>Username<input type=text name=username required autofocus autocomplete=username></label>"
+                "<label>Password<input type=password name=password required autocomplete=current-password></label>"
+                "<p><button>Sign in</button></p></form></section>")
+    return page(body, poll=False)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -735,36 +862,45 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def authorized(self):
-        if not PASSWORD:
-            return True
-        import base64
-        hdr = self.headers.get("Authorization", "")
-        if hdr.startswith("Basic "):
-            try:
-                user_pw = base64.b64decode(hdr[6:]).decode()
-                if user_pw.split(":", 1)[1] == PASSWORD:
-                    return True
-            except Exception:
-                pass
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="GOG Automatic Downloader"')
-        self.end_headers()
-        return False
+    def cookie_token(self):
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie", ""))
+        except Exception:
+            return ""
+        return c[COOKIE_NAME].value if COOKIE_NAME in c else ""
 
-    def send(self, code, body, ctype="text/html; charset=utf-8"):
+    def signed_in_web(self):
+        return session_valid(self.cookie_token())
+
+    def client_ip(self):
+        return self.client_address[0]
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", cookie=None):
         data = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(data)
 
-    def redirect(self):
+    def redirect(self, to="./", cookie=None):
         self.send_response(303)
-        self.send_header("Location", "./")
+        self.send_header("Location", to)
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
+
+    def session_cookie(self, token):
+        if not token:
+            return COOKIE_NAME + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+        return (COOKIE_NAME + "=" + token + "; Path=/; Max-Age=" + str(SESSION_DAYS * 86400)
+                + "; HttpOnly; SameSite=Strict" + ("; Secure" if COOKIE_SECURE else ""))
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
@@ -772,8 +908,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, "ok", "text/plain")
         if path == "/favicon.svg":
             return self.send(200, LOGO, "image/svg+xml")
-        if not self.authorized():
-            return
+        if not has_account():
+            if path == "/setup":
+                return self.send(200, render_auth("setup"))
+            return self.send(401, "Not set up", "text/plain") if path.startswith("/api/") else self.redirect("setup")
+        if path in ("/setup", "/login"):
+            if self.signed_in_web():
+                return self.redirect("./")
+            if path == "/login":
+                return self.send(200, render_auth("login"))
+            return self.redirect("login")
+        if not self.signed_in_web():
+            return self.send(401, "Signed out", "text/plain") if path.startswith("/api/") else self.redirect("login")
         if path == "/api/status":
             body = dict(status, log=list(log_lines)[-150:], done_h=human(status["done"]), total_h=human(status["total"]))
             return self.send(200, json.dumps(body), "application/json")
@@ -782,27 +928,69 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, "Not found", "text/plain")
 
     def do_POST(self):
-        if not self.authorized():
-            return
         origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
         if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
             return self.send(403, "Cross-site request refused", "text/plain")
-        length = int(self.headers.get("Content-Length") or 0)
-        form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True).items()}
+        length = min(int(self.headers.get("Content-Length") or 0), 64 * 1024)
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"),
+                                                          keep_blank_values=True).items()}
         path = urllib.parse.urlparse(self.path).path
+
+        # Sign-in pages (no session needed)
+        if path == "/setup":
+            if has_account():
+                return self.send(403, "Already set up", "text/plain")
+            try:
+                if not form.get("username", "").strip():
+                    raise ValueError("Enter a username.")
+                check_new_password(form.get("password", ""), form.get("confirm", ""))
+            except ValueError as e:
+                return self.send(200, render_auth("setup", str(e)))
+            set_account(form["username"], form["password"])
+            log("Web account created for %s" % form["username"].strip())
+            return self.redirect("./", self.session_cookie(new_session()))
+        if path == "/login":
+            ip = self.client_ip()
+            if too_many_failures(ip):
+                return self.send(429, render_auth("login", "Too many wrong tries. Wait 15 minutes and try again."))
+            if check_login(form.get("username", ""), form.get("password", "")):
+                login_failures.pop(ip, None)
+                return self.redirect("./", self.session_cookie(new_session()))
+            login_failures.setdefault(ip, []).append(time.time())
+            log("Failed web sign-in from %s" % ip)
+            time.sleep(1)
+            return self.send(200, render_auth("login", "Wrong username or password."))
+
+        if not has_account():
+            return self.redirect("setup")
+        if not self.signed_in_web():
+            return self.redirect("login")
+
         try:
-            if path == "/sync":
+            if path == "/logout":
+                end_session(self.cookie_token())
+                return self.redirect("login", self.session_cookie(""))
+            elif path == "/account":
+                if not check_login(get_auth().get("username", ""), form.get("current", "")):
+                    raise ValueError("Current password is wrong.")
+                if not form.get("username", "").strip():
+                    raise ValueError("Enter a username.")
+                check_new_password(form.get("password", ""), form.get("confirm", ""))
+                set_account(form["username"], form["password"])
+                log("Web account changed; other devices signed out")
+                return self.redirect("./", self.session_cookie(new_session()))
+            elif path == "/sync":
                 start_sync(form.get("id"))
             elif path == "/stop":
                 stop_flag.set()
                 log("Stopping after the current chunk...")
-            elif path == "/login":
+            elif path == "/gog-login":
                 login_with(form.get("url", ""))
-            elif path == "/logout":
+            elif path == "/gog-logout":
                 with file_lock:
                     if os.path.exists(TOKEN_FILE):
                         os.remove(TOKEN_FILE)
-                log("Signed out")
+                log("Signed out of GOG")
             elif path == "/settings":
                 s = get_settings()
                 s["platforms"] = {k: ("p_" + k) in form for k, _, _ in PLATFORMS}
@@ -821,7 +1009,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, render_home("<span class=bad>" + esc(e) + "</span>"))
         self.redirect()
 
-
 def main():
     for d in (CONFIG_DIR, STAGING_DIR):
         os.makedirs(d, exist_ok=True)
@@ -832,7 +1019,21 @@ def main():
         for name in os.listdir(ARCHIVE_DIR):
             if name.endswith(".7z.partial"):
                 os.remove(os.path.join(ARCHIVE_DIR, name))
-    log("GOG Automatic Downloader %s listening on port %d%s" % (VERSION, PORT, "" if PASSWORD else " (no password set)"))
+    if RESET_LOGIN and os.path.exists(AUTH_FILE):
+        if get_auth().get("reset_used") == RESET_LOGIN:
+            log("GOGA_RESET_LOGIN was already used with this value; keeping the current account. "
+                "You can remove it from the YAML.")
+        else:
+            with file_lock:
+                a = get_auth()
+                os.remove(AUTH_FILE)
+                save_json(AUTH_FILE, {"reset_used": RESET_LOGIN}) if a else None
+            log("GOGA_RESET_LOGIN: web account removed. Open the page to create a new one.")
+    if os.environ.get("GOGA_PASSWORD"):
+        log("Note: GOGA_PASSWORD is no longer used; the page now has its own sign-in. You can remove it from the YAML.")
+    log("GOG Automatic Downloader %s listening on port %d" % (VERSION, PORT))
+    if not has_account():
+        log("First run: open the page to create your account")
     if not find_7z():
         log("WARNING: 7z not found; archives cannot be made")
     threading.Thread(target=scheduler, daemon=True).start()

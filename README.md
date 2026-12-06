@@ -6,7 +6,7 @@
 
 **Automatic, self-hosted backups of your GOG library as clean 7z files, on TrueNAS or Docker**
 
-![Version](https://img.shields.io/badge/version-2026--12--05-a96cf0)
+![Version](https://img.shields.io/badge/version-2026--12--05%20mk1-a96cf0)
 ![Python](https://img.shields.io/badge/python-3.13%20·%20stdlib%20only-3776AB)
 ![TrueNAS SCALE](https://img.shields.io/badge/TrueNAS%20SCALE-24.10%2B-0095D5)
 ![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fseanwithanai%2Fgog--automatic--downloader-2496ED)
@@ -37,9 +37,9 @@ It's a single Python file using only the Python standard library, plus 7-Zip. It
 
 ## Screenshots
 
-| Dashboard | On a phone |
-|---|---|
-| ![Dashboard](docs/screenshots/dashboard.png) | ![The dashboard on a phone](docs/screenshots/phone.png) |
+| First visit: create your account | Sign in | On a phone |
+|---|---|---|
+| ![First-run setup: choose a username and password](docs/screenshots/setup.png) | ![Sign-in page](docs/screenshots/login.png) | ![The dashboard on a phone](docs/screenshots/phone.png) |
 
 <sub>Screenshots use example data.</sub>
 
@@ -55,6 +55,7 @@ It's a single Python file using only the Python standard library, plus 7-Zip. It
 - **Daily schedule.** Pick the hour. You can also sync everything, or a single game, with one click.
 - **Resumable downloads.** Interrupted downloads retry and pick up where they left off.
 - **Low disk overhead.** Only one game and platform is staged at a time, so you need free space for the biggest game, not your whole library.
+- **Its own sign-in.** The first visit asks you to create a username and password; after that the page needs a sign-in, which lasts 30 days per device. Change the username or password any time from **Account**.
 - **Works on phones.** The page fits any screen.
 
 ## Installation
@@ -73,8 +74,8 @@ Create these datasets with the **Apps** dataset preset:
 
 If you want to browse `Games/GOG` from other computers, give it the **SMB** preset instead and add the **apps** user with **Modify** permission in its ACL.
 
-1. **Install the app.** Go to **Apps → Discover Apps → ⋮ → Install via YAML**, name it `gog-automatic-downloader`, and paste [`truenas-app.yaml`](truenas-app.yaml). Change `GOGA_PASSWORD`, and the dataset paths if yours differ.
-2. **Open it.** Go to `http://<truenas-ip>:8765`. Any username works with your password.
+1. **Install the app.** Go to **Apps → Discover Apps → ⋮ → Install via YAML**, name it `gog-automatic-downloader`, and paste [`truenas-app.yaml`](truenas-app.yaml). Change the dataset paths if yours differ.
+2. **Open it and create your account.** Go to `http://<truenas-ip>:8765`. The first visit asks for a username and password (at least 8 characters); you'll use them to sign in from then on. Do this right after installing, since until an account exists anyone on your network who opens the page could create it.
 3. **Sign in to GOG.** Click **Open GOG sign-in** and sign in. You'll land on a mostly blank GOG page. Copy its full address (it contains `code=`), paste it into the box, and click **Finish sign-in**. Do this right away, because the code expires within minutes.
 4. **Choose your settings** and click **Sync now**.
 
@@ -85,12 +86,12 @@ The first sync downloads your whole library, so it can take hours or days. After
 ### Docker (any Linux PC, Raspberry Pi, NAS…)
 
 1. Make a folder (for example `~/gog-downloader`) and save [`docker-compose.yml`](docker-compose.yml) in it.
-2. Change `GOGA_PASSWORD`, then run:
+2. Run:
    ```sh
    mkdir games && sudo chown 568:568 games
    docker compose up -d
    ```
-3. Open `http://<this-computer's-ip>:8765` and follow steps 3–4 above.
+3. Open `http://<this-computer's-ip>:8765`, create your account, and follow steps 3–4 above.
 
 This works on regular PCs (amd64) and on Raspberry Pi / ARM (arm64).
 
@@ -124,8 +125,9 @@ Set these in the `environment:` section of `truenas-app.yaml` or `docker-compose
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GOGA_PASSWORD` | *(none)* | Password for the web page. Leave it empty only on a network you fully trust. |
 | `TZ` | UTC | Time zone; the daily sync runs at the chosen hour in this zone |
+| `GOGA_RESET_LOGIN` | *(empty)* | Forgot the password? Set any new value (for example today's date) and restart: the web account is removed and the page asks you to create a new one. Each value works once, so leaving it in the YAML is harmless. Settings, GOG sign-in and 7z files are kept. |
+| `GOGA_COOKIE_SECURE` | 0 | Set to `1` when the page is served over HTTPS |
 | `GOGA_PORT` | 8765 | Port inside the container |
 
 Everything else (platforms, DLC, extras, language, keeping old versions, schedule) is set on the web page.
@@ -145,18 +147,20 @@ The year comes from the release date on GOG's store page, or from the game's own
 
 - **Your GOG password never passes through the app.** You sign in on GOG's own page, using the same sign-in flow as GOG Galaxy and the other open-source downloaders. The app keeps only a renewable token, in `config/token.json` (readable only by the app).
 - **The token goes only to GOG's API servers.** Download redirects are followed by hand, so the token is never sent to the download CDN.
-- **The web page** is protected by a password, and settings changes from other sites are refused.
+- **The web page** has its own account. Passwords are stored only as scrypt hashes, and sign-ins as hashed random tokens, so even a copy of `config/auth.json` can't be used to sign in. Sign-in cookies are `HttpOnly` and `SameSite=Strict`, five wrong passwords lock that device out for 15 minutes, and requests from other sites are refused.
 - **No telemetry.** The app talks only to GOG.
 - **Keep it on your LAN.** Don't forward port 8765 to the internet; use a VPN such as Tailscale to reach it from away.
 
 ## Backups
 
-Snapshot the **`config`** dataset: it holds your settings, the GOG sign-in and the fingerprints that let the app skip unchanged games. If you lose it, sign in again; the next sync re-downloads every game once to rebuild the fingerprints. **`staging`** never needs a backup.
+Snapshot the **`config`** dataset: it holds your settings, the web account, the GOG sign-in and the fingerprints that let the app skip unchanged games. If you lose it, sign in again; the next sync re-downloads every game once to rebuild the fingerprints. **`staging`** never needs a backup.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
+| Forgot the page's username or password | **Edit** the app, add `GOGA_RESET_LOGIN: "<today's date>"` under `environment:`, **Save**, then open the page and create a new account. Nothing else is lost. |
+| **Too many wrong tries** | Wait 15 minutes, or restart the app. |
 | Won't start: **Permission denied** in the log | The datasets need the **Apps** preset, or the `apps` user with Modify access. |
 | **Sign-in problem** in the log | Click **Sign out**, then sign in again. Paste the GOG address right away, because the code expires within minutes. |
 | A game shows a red error | Click **Sync** on that game's row to retry just that game. |
@@ -179,6 +183,7 @@ docs/                logo and README screenshots
 
 | Version | Notes |
 |---|---|
+| **2026-12-05 mk1** | **Proper sign-in for the web page.** The first visit asks you to create a username and password; after that you sign in (lasts 30 days per device), with **Sign out** and **Change username or password** under **Account**. Passwords are scrypt-hashed, wrong guesses are limited, and `GOGA_RESET_LOGIN` resets a forgotten password. `GOGA_PASSWORD` is no longer used; you can remove it from your YAML. |
 | **2026-12-05** | First release. GOG sign-in from the web page; daily or one-click syncs; Windows, Linux and macOS each in their own `Title (Year) Platform.7z`; DLC inside each game's 7z; optional Extras 7z; update detection by fingerprint; per-game year correction with instant renaming; keep or replace old versions; resumable downloads; password-protected page; ready-made image with one-click TrueNAS updates. |
 
 ---

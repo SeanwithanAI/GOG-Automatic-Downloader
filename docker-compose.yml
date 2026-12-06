@@ -1,9 +1,9 @@
 # GOG Automatic Downloader with Docker (any Linux PC, Raspberry Pi, Synology, Unraid, etc.)
 #
 #   1. Save this file in a new folder, e.g. ~/gog-downloader/docker-compose.yml
-#   2. Change GOGA_PASSWORD and the games folder path below.
+#   2. Change the games folder path below if you like.
 #   3. In that folder run:   docker compose up -d
-#   4. Open http://<this-computer's-ip>:8765
+#   4. Open http://<this-computer's-ip>:8765 and create your username and password.
 #
 # Update by hand:   docker compose pull && docker compose up -d
 # Or let it update itself: remove the # in front of the "watchtower" section below.
@@ -16,7 +16,7 @@ services:
       - "8765:8765"                    # change the first 8765 if that port is taken
     environment:
       TZ: America/Chicago              # your time zone
-      GOGA_PASSWORD: "change-this-password"
+      # GOGA_RESET_LOGIN: "2026-12-05"   # forgot the password? set any new value, then: docker compose up -d
     volumes:
       - gog-config:/config             # settings, GOG sign-in, log
       - gog-staging:/staging           # temporary downloads
