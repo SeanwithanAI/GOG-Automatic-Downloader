@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2026-12-05-mk2"
+VERSION = "2026-12-05-mk3"
 
 CONFIG_DIR = os.environ.get("GOGA_CONFIG", "/config")
 STAGING_DIR = os.environ.get("GOGA_STAGING", "/staging")
@@ -859,194 +859,387 @@ LOGO = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
         "<path d='M26 40h12' stroke='#fff' stroke-width='4' stroke-linecap='round'/></svg>")
 
 CSS = """
-:root{--bg:#14161a;--card:#1d2026;--line:#2c3038;--text:#e7e9ee;--dim:#9aa1ad;--acc:#a96cf0;--ok:#4cc38a;--bad:#ef6461}
-*{box-sizing:border-box}[hidden]{display:none!important}input[type=checkbox]{accent-color:var(--acc);width:16px;height:16px}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;flex-wrap:wrap}header svg{width:34px;height:34px}
-h1{font-size:20px;margin:0}header small{color:var(--dim)}
-main{max-width:1000px;margin:0 auto;padding:16px;display:grid;gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
-h2{font-size:16px;margin:0 0 10px}
-button,.btn{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
-button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
-button.small{padding:4px 10px;font-size:13px}
-input[type=text],input[type=number],input[type=password],select{background:#111318;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;width:100%}
-label{display:flex;gap:8px;align-items:center;margin:6px 0}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
-.bar{height:8px;background:#111318;border-radius:6px;overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--acc);width:0}
-.dim{color:var(--dim)}.ok{color:var(--ok)}.bad{color:var(--bad)}
-table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-th{color:var(--dim);font-weight:500;font-size:13px}
-.chip{display:inline-block;background:#111318;border:1px solid var(--line);border-radius:999px;padding:1px 8px;margin:2px;font-size:12px}
-pre{background:#0e1014;border-radius:8px;padding:10px;max-height:320px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:0}
-.auth{max-width:400px;width:100%;margin:6vh auto 0}.auth label{display:block}.auth input{margin-top:4px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-details summary{cursor:pointer;color:var(--dim);margin:8px 0}
-.problem{border-color:var(--bad)}.problem ul{margin:6px 0;padding-left:20px}
-button[disabled]{opacity:.45;cursor:not-allowed}
-label.numrow{display:block;margin:6px 0}input.num{width:80px!important;display:inline-block;margin:0 4px;padding:4px 6px}
-.year{width:76px!important;padding:4px 6px!important}
-form.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
-ol{padding-left:20px}
-@media(max-width:640px){td.hide,th.hide{display:none}}
+:root{
+  --bg:#0b0d12;--bg2:#10131a;--card:#151922;--card2:#1b202b;--line:#252b38;--line2:#313848;
+  --text:#e9ecf2;--dim:#8d95a7;--faint:#5f677a;
+  --acc:#a46cf2;--acc2:#6b4fe6;--accsoft:rgba(164,108,242,.14);
+  --ok:#3ecf8e;--oksoft:rgba(62,207,142,.13);--warn:#f5b14c;--bad:#f2667a;--badsoft:rgba(242,102,122,.12);
+  --r:16px;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 10px 30px -12px rgba(0,0,0,.6);
+  color-scheme:dark}
+@media (prefers-color-scheme:light){:root{
+  --bg:#f4f5f9;--bg2:#eceef4;--card:#ffffff;--card2:#f6f7fb;--line:#e3e6ee;--line2:#d3d8e3;
+  --text:#171a23;--dim:#5d6578;--faint:#8b93a5;--accsoft:rgba(124,77,230,.10);
+  --oksoft:rgba(30,170,110,.12);--ok:#16a06a;--badsoft:rgba(220,60,80,.10);--bad:#d63c55;
+  --shadow:0 1px 2px rgba(20,25,40,.05),0 8px 24px -12px rgba(20,25,40,.18);color-scheme:light}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+html{background:var(--bg)}
+body{margin:0;min-height:100vh;color:var(--text);
+  font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  background:radial-gradient(1200px 500px at 85% -120px,var(--accsoft),transparent 70%),var(--bg);
+  -webkit-font-smoothing:antialiased}
+a{color:var(--acc)}
+.num{font-variant-numeric:tabular-nums}
+/* top bar */
+.top{position:sticky;top:0;z-index:5;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  background:color-mix(in srgb,var(--bg) 78%,transparent);border-bottom:1px solid var(--line)}
+.top .in{max-width:1240px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:12px}
+.brand{display:flex;align-items:center;gap:11px;min-width:0}
+.brand svg{width:34px;height:34px;flex:none;filter:drop-shadow(0 4px 12px rgba(124,77,230,.35))}
+.brand b{font-size:16px;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{font-size:11.5px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 8px;white-space:nowrap}
+.sp{flex:1}
+.chip{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;border-radius:999px;
+  padding:5px 11px;background:var(--card2);border:1px solid var(--line);white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
+.chip.run{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 40%,var(--line));background:var(--accsoft)}
+.chip.run .dot{background:var(--acc);animation:pulse 1.4s ease-in-out infinite}
+.chip.ok .dot{background:var(--ok)}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--acc) 60%,transparent)}50%{box-shadow:0 0 0 6px transparent}}
+.user{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px}
+.avatar{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:13px;
+  color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2))}
+/* layout */
+.wrap{max-width:1240px;margin:0 auto;padding:22px 20px 48px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;align-items:start}
+.col{display:grid;gap:20px;min-width:0}
+@media(max-width:980px){.layout{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:20px}
+.card h2{font-size:15px;margin:0;letter-spacing:-.01em}
+.card .sub{color:var(--dim);font-size:13px;margin:2px 0 0}
+.head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.ico{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;background:var(--accsoft);color:var(--acc)}
+.ico svg{width:18px;height:18px}
+/* buttons */
+button,.btn{white-space:nowrap;font:inherit;font-weight:600;font-size:14px;border:0;border-radius:10px;padding:9px 16px;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;transition:filter .15s,transform .05s,background .15s}
+button:active{transform:translateY(1px)}
+.primary{color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2));box-shadow:0 6px 18px -8px rgba(124,77,230,.8)}
+.primary:hover{filter:brightness(1.08)}
+.ghost{background:var(--card2);color:var(--text);border:1px solid var(--line)}
+.ghost:hover{border-color:var(--line2)}
+.danger{background:var(--badsoft);color:var(--bad);border:1px solid transparent}
+.sm{padding:6px 11px;font-size:13px;border-radius:9px}
+.block{width:100%}
+button[disabled]{opacity:.45;cursor:not-allowed;box-shadow:none}
+button svg{width:16px;height:16px}
+/* inputs */
+input[type=text],input[type=password],input[type=number],input[type=search],select{
+  font:inherit;color:var(--text);background:var(--bg2);border:1px solid var(--line);border-radius:10px;
+  padding:9px 12px;width:100%;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--accsoft)}
+.field{display:grid;gap:6px;margin:12px 0;font-size:13px;color:var(--dim);font-weight:500}
+/* switches */
+.opt{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 0;border-top:1px solid var(--line);cursor:pointer}
+.opt:first-of-type{border-top:0}
+.opt span{font-size:14px}.opt small{display:block;color:var(--dim);font-size:12.5px;margin-top:1px}
+input.tg{appearance:none;-webkit-appearance:none;flex:none;width:40px;height:23px;border-radius:999px;margin:0;cursor:pointer;
+  background:var(--line2);position:relative;transition:background .2s}
+input.tg::after{content:"";position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;
+  box-shadow:0 1px 3px rgba(0,0,0,.35);transition:transform .2s}
+input.tg:checked{background:linear-gradient(135deg,var(--acc),var(--acc2))}
+input.tg:checked::after{transform:translateX(17px)}
+input.tg:focus-visible{box-shadow:0 0 0 3px var(--accsoft)}
+.group{margin-top:16px}.group:first-child{margin-top:4px}
+.group>b{display:block;font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:2px}
+.inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.inline input[type=number]{width:84px}
+/* hero */
+.hero{padding:22px;position:relative;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:-1px;border-radius:inherit;pointer-events:none;
+  background:linear-gradient(135deg,var(--accsoft),transparent 45%)}
+.hero>*{position:relative}
+.now{font-size:20px;font-weight:700;letter-spacing:-.015em;margin:2px 0 2px;min-height:30px}
+.file{color:var(--dim);font-size:13px;min-height:20px;overflow-wrap:anywhere}
+.bar{height:8px;background:var(--bg2);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:12px 0 8px}
+.bar i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,var(--acc2),var(--acc));transition:width .6s ease}
+.meta{display:flex;justify-content:space-between;gap:10px;color:var(--dim);font-size:12.5px;flex-wrap:wrap}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:18px}
+@media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.stat{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
+.stat small{display:block;color:var(--dim);font-size:12px}
+.stat b{display:block;font-size:20px;letter-spacing:-.02em;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mini{height:5px;border-radius:999px;background:var(--bg2);overflow:hidden;margin-top:8px}
+.mini i{display:block;height:100%;background:var(--ok);border-radius:inherit}
+.mini i.hi{background:var(--warn)}.mini i.full{background:var(--bad)}
+/* alerts */
+.alert{border-radius:var(--r);padding:14px 16px;border:1px solid;display:flex;gap:12px;align-items:flex-start}
+.alert.bad{background:var(--badsoft);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
+.alert.bad b{color:var(--bad)}
+.alert ul{margin:6px 0 4px;padding-left:18px}.alert p{margin:4px 0 0;color:var(--dim);font-size:13px}
+.alert svg{width:20px;height:20px;flex:none;color:var(--bad);margin-top:2px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.dim{color:var(--dim)}
+/* library */
+.tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-left:auto}
+.tools input{width:200px}
+.seg{display:inline-flex;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:3px}
+.seg button{background:transparent;color:var(--dim);padding:5px 10px;font-size:12.5px;border-radius:7px}
+.seg button.on{background:var(--card);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.games{display:grid}
+.game{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:14px;align-items:center;padding:12px 4px;border-top:1px solid var(--line)}
+.game:first-child{border-top:0}
+.game .t{font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.game .err{color:var(--bad);font-size:12.5px;margin-top:2px}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.tag{font-size:12px;border-radius:7px;padding:2px 8px;background:var(--card2);border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.tag b{color:var(--text);font-weight:600}
+.tag.none{border-style:dashed}
+.yr{display:flex;gap:6px;align-items:center}
+.yr input{width:70px;padding:6px 8px;text-align:center}
+@media(max-width:640px){.game{grid-template-columns:1fr auto}.game .yr{grid-column:1;grid-row:2}.tools input{width:100%}.tools{width:100%}}
+.empty{color:var(--dim);text-align:center;padding:26px 10px}
+@media(max-width:560px){.hero .head>div:first-child{flex-basis:100%}.hero .head form,.hero .head form button{width:100%}.top .pill{display:none}.top .in{padding:10px 14px}.wrap{padding:16px 12px 40px}.card{padding:16px}}
+/* log */
+pre{margin:0;background:#07090d;color:#cfd5e1;border:1px solid var(--line);border-radius:12px;padding:12px 14px;
+  max-height:340px;overflow:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap}
+details>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13.5px;font-weight:600}
+details>summary::-webkit-details-marker{display:none}
+details>summary::before{content:"";width:7px;height:7px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg);transition:transform .2s;margin-right:2px}
+details[open]>summary::before{transform:rotate(45deg)}
+ol.steps{margin:6px 0 14px;padding-left:20px;color:var(--dim)}ol.steps li{margin:4px 0}
+.status-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--oksoft);color:var(--ok);font-weight:600;font-size:14px}
+.status-row .dot{background:var(--ok)}
+/* auth */
+.auth{min-height:100vh;display:grid;place-items:center;padding:24px}
+.auth .card{width:100%;max-width:400px;padding:30px}
+.auth .logo{display:grid;place-items:center;margin-bottom:16px}
+.auth .logo svg{width:60px;height:60px;filter:drop-shadow(0 10px 24px rgba(124,77,230,.45))}
+.auth h1{font-size:22px;text-align:center;margin:0;letter-spacing:-.02em}
+.auth .sub{text-align:center;color:var(--dim);margin:6px 0 18px;font-size:14px}
+.auth .err{background:var(--badsoft);color:var(--bad);border-radius:10px;padding:9px 12px;font-size:13.5px;margin-bottom:6px}
+.auth .foot{text-align:center;color:var(--faint);font-size:12px;margin-top:16px}
+.toast{background:var(--badsoft);color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 35%,transparent);border-radius:12px;padding:11px 14px;font-weight:500}
 """
+
+ICONS = {
+    "sync": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M21 12a9 9 0 0 1-15.3 6.4L3 16'/><path d='M3 12A9 9 0 0 1 18.3 5.6L21 8'/><path d='M21 3v5h-5'/><path d='M3 21v-5h5'/></svg>",
+    "stop": "<svg viewBox='0 0 24 24' fill='currentColor'><rect x='6' y='6' width='12' height='12' rx='2'/></svg>",
+    "user": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round'><circle cx='12' cy='8' r='4'/><path d='M4 21a8 8 0 0 1 16 0'/></svg>",
+    "gear": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z'/></svg>",
+    "games": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='2' y='6' width='20' height='12' rx='4'/><path d='M6 12h4M8 10v4'/><circle cx='15.5' cy='11' r='.8' fill='currentColor'/><circle cx='17.5' cy='13' r='.8' fill='currentColor'/></svg>",
+    "log": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round'><path d='M4 6h16M4 12h16M4 18h10'/></svg>",
+    "link": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7'/><path d='M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7'/></svg>",
+    "warn": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/><path d='M12 9v4M12 17h.01'/></svg>",
+}
 
 JS = """
-async function poll(){try{const r=await fetch('api/status');const s=await r.json();
-document.getElementById('st').textContent=s.state==='running'?'Working':'Idle';
-document.getElementById('game').textContent=s.game||'';
-document.getElementById('file').textContent=s.file?(s.file+(s.total?'  '+s.done_h+' of '+s.total_h:'')):'';
-document.getElementById('games').textContent=s.games_total?(s.games_done+' of '+s.games_total+' games'):'';
-document.getElementById('pb').style.width=(s.total?Math.round(100*s.done/s.total):0)+'%';
-document.getElementById('log').textContent=s.log.join('\\n');
-document.getElementById('runbtn').hidden=s.state==='running';document.getElementById('stopbtn').hidden=s.state!=='running';
+const $=id=>document.getElementById(id);let was=null;
+async function poll(){try{const r=await fetch('api/status',{cache:'no-store'});if(r.status===401){location.href='login';return}
+const s=await r.json();const run=s.state==='running';
+$('chip').className='chip '+(run?'run':'ok');$('chiptxt').textContent=run?'Syncing':'Idle';
+$('now').textContent=run?(s.game||'Starting…'):'All caught up';
+$('file').textContent=run?(s.file||''):($('file').dataset.idle||'');
+const pct=s.total?Math.min(100,Math.round(100*s.done/s.total)):0;
+$('pb').style.width=(run?pct:0)+'%';
+$('bytes').textContent=run&&s.total?(s.done_h+' of '+s.total_h+' · '+pct+'%'):'';
+$('games').textContent=run&&s.games_total?((s.games_done+1>s.games_total?s.games_total:s.games_done+1)+' of '+s.games_total+' games'):'';
+$('runbtn').hidden=run;$('stopbtn').hidden=!run;
+const lg=$('log');const atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-8;lg.textContent=s.log.join('\\n');if(atEnd)lg.scrollTop=lg.scrollHeight;
+if(was===true&&!run)setTimeout(()=>location.reload(),800);was=run;
 }catch(e){}}
 setInterval(poll,2000);poll();
+let filt='all';
+function lib(){const q=($('q').value||'').toLowerCase();let n=0;
+document.querySelectorAll('.game').forEach(g=>{const ok=(filt==='all'||g.dataset.state===filt)&&g.dataset.t.includes(q);g.hidden=!ok;if(ok)n++});
+$('nores').hidden=n>0}
+document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.seg button').forEach(x=>x.classList.remove('on'));b.classList.add('on');filt=b.dataset.f;lib()});
+if($('q'))$('q').oninput=lib;
 """
 
 
-def page(body, poll=True):
+def page(body, poll=True, title="GOG Automatic Downloader"):
     return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>GOG Automatic Downloader</title><link rel=icon href='favicon.svg'><style>" + CSS + "</style></head><body>"
-            "<header>" + LOGO + "<h1>GOG Automatic Downloader</h1><small>" + VERSION.replace("-mk", " mk") + "</small></header><main>"
-            + body + "</main>" + ("<script>" + JS + "</script>" if poll else "") + "</body></html>")
+            "<meta name=theme-color content='#0b0d12'>"
+            "<title>" + esc(title) + "</title><link rel=icon href='favicon.svg'><style>" + CSS + "</style></head><body>"
+            + body + ("<script>" + JS + "</script>" if poll else "") + "</body></html>")
 
 
 def esc(s):
     return html.escape(str(s if s is not None else ""))
 
 
+def next_sync_text(s):
+    if not s["schedule_enabled"]:
+        return "Automatic sync is off"
+    now = datetime.now()
+    h = int(s["schedule_hour"])
+    when = datetime(2000, 1, 1, h).strftime("%I:00 %p").lstrip("0")
+    return "Next automatic sync " + ("today" if now.hour < h else "tomorrow") + " at " + when
+
+
+def toggle(name, checked, text, hint=""):
+    return ("<label class=opt><span>" + text + ("<small>" + hint + "</small>" if hint else "") + "</span>"
+            "<input class=tg type=checkbox name=" + name + (" checked" if checked else "") + "></label>")
+
+
 def render_home(msg=""):
     s = get_settings()
     st = get_state()
     sevenz = find_7z()
-    parts = []
-    if msg:
-        parts.append("<div class=card>" + msg + "</div>")
-
     probs = folder_problems()
+    user = get_auth().get("username") or ""
+    games = sorted(st["games"].items(), key=lambda kv: (kv[1].get("title") or "").lower())
+    n_arch = sum(len(g.get("archives") or {}) for _, g in games)
+    arch_size = sum((a.get("size") or 0) for _, g in games for a in (g.get("archives") or {}).values())
+    try:
+        du = shutil.disk_usage(ARCHIVE_DIR)
+        used_pct = int(100 * (du.total - du.free) / du.total) if du.total else 0
+        free_txt, total_txt = human(du.free), human(du.total)
+    except OSError:
+        used_pct, free_txt, total_txt = 0, "–", "–"
+
+    out = []
+    # top bar
+    out.append(
+        "<header class=top><div class=in><div class=brand>" + LOGO + "<b>GOG Automatic Downloader</b>"
+        "<span class=pill>" + esc(VERSION.replace("-mk", " mk")) + "</span></div><div class=sp></div>"
+        "<span id=chip class='chip ok'><i class=dot></i><span id=chiptxt>Idle</span></span>"
+        "<div class=user><span class=avatar>" + esc((user[:1] or "?").upper()) + "</span>"
+        "<form method=post action=logout><button class='ghost sm' title='Sign out'>Sign out</button></form></div>"
+        "</div></header><div class=wrap>")
+    if msg:
+        out.append("<div class=toast style='margin-bottom:20px'>" + msg + "</div>")
     if probs:
-        parts.append("<section class='card problem'><h2 class=bad>Syncing is paused</h2><ul>"
-                     + "".join("<li>" + esc(p) + "</li>" for p in probs)
-                     + "</ul><p class=dim>Fix it in Apps &gt; Installed &gt; gog-automatic-downloader &gt; Edit, "
-                       "then Save. Nothing will be downloaded until this message is gone.</p></section>")
+        out.append("<div class='alert bad' style='margin-bottom:20px'>" + ICONS["warn"] + "<div><b>Syncing is paused</b><ul>"
+                   + "".join("<li>" + esc(p) + "</li>" for p in probs)
+                   + "</ul><p>Fix it in Apps › Installed › gog-automatic-downloader › Edit, then Save. "
+                     "Nothing is downloaded until this message is gone.</p></div></div>")
+    out.append("<div class=layout><div class=col>")
 
-    # status
-    def usage(path):
-        try:
-            du = shutil.disk_usage(path)
-            return human(du.free) + " free of " + human(du.total)
-        except OSError:
-            return "<span class=bad>not found</span>"
-    if same_disk(ARCHIVE_DIR, STAGING_DIR):
-        space = "Games folder: " + usage(ARCHIVE_DIR) + " (staging shares it)"
-    else:
-        space = "Games folder: " + usage(ARCHIVE_DIR) + " &middot; Staging: " + usage(STAGING_DIR)
-    parts.append(
-        "<section class=card><h2>Status: <span id=st>Idle</span></h2>"
-        "<div id=game></div><div id=file class=dim></div><div class=bar><i id=pb></i></div>"
-        "<div id=games class=dim></div>"
-        "<p class=dim>Last finished sync: " + esc(st.get("last_sync") or "never") + " &middot; " + space
-        + (" &middot; <span class=bad>7z missing</span>" if not sevenz else "") + "</p>"
-        "<form method=post action=sync class=inline><button id=runbtn" + (" disabled" if probs else "") + ">Sync now</button></form> "
-        "<form method=post action=stop class=inline><button id=stopbtn class=ghost hidden>Stop</button></form>"
-        "</section>")
-
-    # account
-    if signed_in():
-        acct = ("<p class=ok>Signed in to GOG.</p><form method=post action=gog-logout>"
-                "<button class='ghost small'>Sign out</button></form>")
-    else:
-        acct = ("<ol><li><a class=btn href='" + esc(LOGIN_URL) + "' target=_blank rel=noopener>Open GOG sign-in</a></li>"
-                "<li>Sign in. You will land on a mostly blank GOG page.</li>"
-                "<li>Copy that page's full address from the address bar and paste it here:</li></ol>"
-                "<form method=post action=gog-login><input type=text name=url placeholder='https://embed.gog.com/on_login_success?origin=client&amp;code=...' required>"
-                "<p><button>Finish sign-in</button></p></form>")
-    parts.append("<section class=card><h2>GOG account</h2>" + acct + "</section>")
-
-    # settings
-    plat = "".join("<label><input type=checkbox name=p_" + k + (" checked" if s["platforms"].get(k) else "") + "> " + l
-                   + (" (no suffix)" if not suf else " (adds \"" + suf.strip() + "\")") + "</label>"
-                   for k, l, suf in PLATFORMS)
-
-    def cb(name, text):
-        return "<label><input type=checkbox name=" + name + (" checked" if s[name] else "") + "> " + text + "</label>"
-    hours = "".join("<option value=%d%s>%s</option>" % (h, " selected" if int(s["schedule_hour"]) == h else "",
-                    datetime(2000, 1, 1, h).strftime("%I:00 %p").lstrip("0")) for h in range(24))
-    parts.append(
-        "<section class=card><h2>Settings</h2><form method=post action=settings><div class=grid2>"
-        "<div><b>Platforms</b>" + plat + "</div>"
-        "<div><b>Content</b>" + cb("include_dlc", "Include DLC (inside each game's 7z)")
-        + cb("include_extras", "Extras as a separate \"Extras\" 7z") + cb("keep_previous", "Keep the last old 7z when a game updates (in _Previous, one per game)")
-        + "<label>Language <input type=text name=language value='" + esc(s["language"]) + "'></label></div>"
-        "<div><b>Space and safety</b>"
-        "<label class=numrow>Always leave <input class=num type=number min=0 max=100000 name=reserve_gb value='"
-        + esc(s.get("reserve_gb", 20)) + "'> GB free on the games folder</label>"
-        + cb("verify_archives", "Check each 7z after packing (slower, catches damaged files)") + "</div>"
-        "<div><b>Schedule</b>" + cb("schedule_enabled", "Sync automatically every day")
-        + "<label>At <select name=schedule_hour>" + hours + "</select></label></div>"
-        "</div><p><button>Save settings</button></p></form></section>")
+    # hero / status
+    idle_line = "Last sync " + (st.get("last_sync") or "never") + " · " + next_sync_text(s)
+    bar_cls = "full" if used_pct >= 95 else ("hi" if used_pct >= 85 else "")
+    out.append(
+        "<section class='card hero'><div class=head><div style='min-width:0;flex:1'>"
+        "<div class=sub>Status</div><div class=now id=now>All caught up</div>"
+        "<div class=file id=file data-idle='" + esc(idle_line) + "'>" + esc(idle_line) + "</div></div>"
+        "<form method=post action=sync><button class=primary id=runbtn" + (" disabled" if probs else "") + ">"
+        + ICONS["sync"] + "Sync now</button></form>"
+        "<form method=post action=stop><button class=danger id=stopbtn hidden>" + ICONS["stop"] + "Stop</button></form></div>"
+        "<div class=bar><i id=pb></i></div><div class=meta><span id=games class=num></span><span id=bytes class=num></span></div>"
+        "<div class=stats>"
+        "<div class=stat><small>Games</small><b class=num>" + str(len(games)) + "</b></div>"
+        "<div class=stat><small>7z files</small><b class=num>" + str(n_arch) + "</b></div>"
+        "<div class=stat><small>Archived</small><b class=num>" + esc(human(arch_size)) + "</b></div>"
+        "<div class=stat><small>Free space</small><b class=num title='of " + esc(total_txt) + "'>" + esc(free_txt) + "</b>"
+        "<div class=mini><i class='" + bar_cls + "' style='width:" + str(used_pct) + "%'></i></div></div>"
+        "</div>"
+        + ("" if sevenz else "<p class=bad style='margin:12px 0 0'>7-Zip is missing from the app, so archives can't be made.</p>")
+        + "</section>")
 
     # library
-    games = sorted(st["games"].items(), key=lambda kv: (kv[1].get("title") or "").lower())
     rows = []
     for gid, g in games:
-        chips = "".join("<span class=chip title='" + esc(a.get("file")) + "'>" + esc(LABEL.get(k, k)) + " &middot; "
-                        + esc(human(a.get("size"))) + "</span>" for k, a in (g.get("archives") or {}).items())
-        err = "<div class=bad>" + esc(g["error"]) + "</div>" if g.get("error") else ""
+        arch = g.get("archives") or {}
+        state = "error" if g.get("error") else ("done" if arch else "missing")
+        tags = "".join("<span class=tag title='" + esc(a.get("file")) + "'><b>" + esc(LABEL.get(k, k)) + "</b> "
+                       + esc(human(a.get("size"))) + "</span>" for k, a in arch.items())
+        if not tags:
+            tags = "<span class='tag none'>Not archived yet</span>"
         yr = g.get("year_override") or g.get("year") or ""
         rows.append(
-            "<tr><td>" + esc(g.get("title")) + err + "</td>"
-            "<td><form method=post action=year class=inline><input type=hidden name=id value='" + esc(gid) + "'>"
-            "<input class=year type=text name=year value='" + esc(yr) + "' placeholder=year>"
-            "<button class='ghost small'>Set</button></form></td>"
-            "<td class=hide>" + (chips or "<span class=dim>not archived yet</span>") + "</td>"
-            "<td><form method=post action=sync class=inline><input type=hidden name=id value='" + esc(gid) + "'>"
-            "<button class='ghost small'>Sync</button></form></td></tr>")
-    parts.append(
-        "<section class=card><h2>Library (" + str(len(games)) + ")</h2>"
-        "<p class=dim>The year comes from GOG's store page. GOG sometimes lists a re-release year, "
-        "so you can correct it here; existing 7z files are renamed right away.</p>"
-        + ("<table><tr><th>Game</th><th>Year</th><th class=hide>Archives</th><th></th></tr>" + "".join(rows) + "</table>"
-           if rows else "<p class=dim>Run a sync to load your library.</p>") + "</section>")
+            "<div class=game data-state=" + state + " data-t='" + esc((g.get("title") or "").lower()) + "'>"
+            "<div style='min-width:0'><div class=t>" + esc(g.get("title")) + "</div>"
+            + ("<div class=err>" + esc(g["error"]) + "</div>" if g.get("error") else "")
+            + "<div class=tags>" + tags + "</div></div>"
+            "<form method=post action=year class=yr><input type=hidden name=id value='" + esc(gid) + "'>"
+            "<input type=text name=year value='" + esc(yr) + "' placeholder=Year inputmode=numeric maxlength=4 class=num>"
+            "<button class='ghost sm'>Set</button></form>"
+            "<form method=post action=sync><input type=hidden name=id value='" + esc(gid) + "'>"
+            "<button class='ghost sm' title='Sync just this game'" + (" disabled" if probs else "") + ">" + ICONS["sync"] + "</button></form>"
+            "</div>")
+    n_err = sum(1 for _, g in games if g.get("error"))
+    n_miss = sum(1 for _, g in games if not g.get("error") and not g.get("archives"))
+    out.append(
+        "<section class=card><div class=head><span class=ico>" + ICONS["games"] + "</span>"
+        "<div><h2>Library</h2><p class=sub>" + str(len(games)) + " games · Year comes from GOG's store page; "
+        "fix it here and files are renamed instantly.</p></div>"
+        + ("<div class=tools><input type=search id=q placeholder='Search games'>"
+           "<div class=seg><button class=on data-f=all>All</button><button data-f=done>Archived</button>"
+           "<button data-f=missing>Pending" + (" " + str(n_miss) if n_miss else "") + "</button>"
+           "<button data-f=error>Errors" + (" " + str(n_err) if n_err else "") + "</button></div></div>" if rows else "")
+        + "</div><div class=games>" + "".join(rows) + "</div>"
+        + ("<p class=empty id=nores hidden>No games match.</p>" if rows else
+           "<p class=empty>Your library shows up here after the first sync.</p>")
+        + "</section>")
 
-    parts.append("<section class=card><h2>Log</h2><pre id=log></pre></section>")
+    # log
+    out.append("<section class=card><details open><summary>Activity log</summary>"
+               "<pre id=log style='margin-top:12px'></pre></details></section>")
+    out.append("</div><div class=col>")
 
-    # web page account
-    parts.append(
-        "<section class=card><div class=row><h2 style='margin:0'>Account</h2>"
-        "<form method=post action=logout class=inline><button class='ghost small'>Sign out</button></form></div>"
-        "<p class=dim>Signed in as <b>" + esc(get_auth().get("username")) + "</b>.</p>"
+    # GOG account
+    if signed_in():
+        gog = ("<div class=status-row><i class=dot></i>Signed in to GOG</div>"
+               "<form method=post action=gog-logout style='margin-top:12px'><button class='ghost sm'>Sign out of GOG</button></form>")
+    else:
+        gog = ("<ol class=steps><li>Open the GOG sign-in and sign in.</li><li>You'll land on a mostly blank GOG page.</li>"
+               "<li>Copy that page's full address and paste it below.</li></ol>"
+               "<a class='btn primary block' href='" + esc(LOGIN_URL) + "' target=_blank rel=noopener>" + ICONS["link"] + "Open GOG sign-in</a>"
+               "<form method=post action=gog-login><label class=field>Address of the blank GOG page"
+               "<input type=text name=url placeholder='https://embed.gog.com/on_login_success?…code=…' required></label>"
+               "<button class='ghost block'>Finish sign-in</button></form>")
+    out.append("<section class=card><div class=head><span class=ico>" + ICONS["link"] + "</span>"
+               "<div><h2>GOG account</h2><p class=sub>Lets the app download your games</p></div></div>" + gog + "</section>")
+
+    # settings
+    plat = "".join(toggle("p_" + k, s["platforms"].get(k), l, "No suffix" if not suf else "Adds “" + suf.strip() + "” after the year")
+                   for k, l, suf in PLATFORMS)
+    hours = "".join("<option value=%d%s>%s</option>" % (h, " selected" if int(s["schedule_hour"]) == h else "",
+                    datetime(2000, 1, 1, h).strftime("%I:00 %p").lstrip("0")) for h in range(24))
+    out.append(
+        "<section class=card><div class=head><span class=ico>" + ICONS["gear"] + "</span>"
+        "<div><h2>Settings</h2><p class=sub>What to download and when</p></div></div>"
+        "<form method=post action=settings>"
+        "<div class=group><b>Platforms</b>" + plat + "</div>"
+        "<div class=group><b>Content</b>"
+        + toggle("include_dlc", s["include_dlc"], "Include DLC", "Inside each game's 7z")
+        + toggle("include_extras", s["include_extras"], "Extras", "Soundtracks, manuals… as a separate 7z")
+        + toggle("keep_previous", s["keep_previous"], "Keep last old version", "One copy per game in _Previous")
+        + "<label class=field>Language<input type=text name=language value='" + esc(s["language"]) + "'></label></div>"
+        "<div class=group><b>Space and safety</b>"
+        "<label class=field>Always leave free on the games folder<span class=inline>"
+        "<input type=number min=0 max=100000 name=reserve_gb value='" + esc(s.get("reserve_gb", 20)) + "' class=num> GB</span></label>"
+        + toggle("verify_archives", s.get("verify_archives", True), "Check each 7z", "Slower, catches damaged files") + "</div>"
+        "<div class=group><b>Schedule</b>"
+        + toggle("schedule_enabled", s["schedule_enabled"], "Sync automatically every day")
+        + "<label class=field>Time<select name=schedule_hour>" + hours + "</select></label></div>"
+        "<button class='primary block' style='margin-top:6px'>Save settings</button></form></section>")
+
+    # account
+    out.append(
+        "<section class=card><div class=head><span class=ico>" + ICONS["user"] + "</span>"
+        "<div><h2>Account</h2><p class=sub>Signed in as <b>" + esc(user) + "</b></p></div></div>"
         "<details><summary>Change username or password</summary>"
-        "<form method=post action=account class=grid2>"
-        "<label>Username<input type=text name=username value='" + esc(get_auth().get("username")) + "' required autocomplete=username></label>"
-        "<label>Current password<input type=password name=current required autocomplete=current-password></label>"
-        "<label>New password<input type=password name=password minlength=8 required autocomplete=new-password></label>"
-        "<label>New password again<input type=password name=confirm minlength=8 required autocomplete=new-password></label>"
-        "<p><button>Save</button></p></form>"
-        "<p class=dim>Saving signs out every other device.</p></details></section>")
-    return page("".join(parts))
+        "<form method=post action=account style='margin-top:6px'>"
+        "<label class=field>Username<input type=text name=username value='" + esc(user) + "' required autocomplete=username></label>"
+        "<label class=field>Current password<input type=password name=current required autocomplete=current-password></label>"
+        "<label class=field>New password<input type=password name=password minlength=8 required autocomplete=new-password></label>"
+        "<label class=field>New password again<input type=password name=confirm minlength=8 required autocomplete=new-password></label>"
+        "<button class='ghost block'>Save</button><p class=sub style='margin-top:8px'>Saving signs out every other device.</p>"
+        "</form></details></section>")
+    out.append("</div></div></div>")
+    return page("".join(out))
 
 
 def render_auth(mode, msg=""):
-    err = "<p class=bad>" + esc(msg) + "</p>" if msg else ""
+    err = "<div class=err>" + esc(msg) + "</div>" if msg else ""
     if mode == "setup":
-        body = ("<section class='card auth'><h2>Welcome</h2>"
-                "<p class=dim>Create the account you'll use to sign in to this page. "
-                "This only appears once, the first time it's opened.</p>" + err +
+        body = ("<h1>Welcome</h1><p class=sub>Create the account you'll use to sign in to this page.</p>" + err +
                 "<form method=post action=setup>"
-                "<label>Username<input type=text name=username required autofocus autocomplete=username></label>"
-                "<label>Password<input type=password name=password minlength=8 required autocomplete=new-password></label>"
-                "<label>Password again<input type=password name=confirm minlength=8 required autocomplete=new-password></label>"
-                "<p><button>Create account</button></p></form>"
-                "<p class=dim>At least 8 characters. Forgot it later? See Troubleshooting in the README.</p></section>")
+                "<label class=field>Username<input type=text name=username required autofocus autocomplete=username></label>"
+                "<label class=field>Password<input type=password name=password minlength=8 required autocomplete=new-password></label>"
+                "<label class=field>Password again<input type=password name=confirm minlength=8 required autocomplete=new-password></label>"
+                "<button class='primary block' style='margin-top:6px'>Create account</button></form>"
+                "<p class=foot>At least 8 characters. This page only appears once.</p>")
     else:
-        body = ("<section class='card auth'><h2>Sign in</h2>" + err +
+        body = ("<h1>Sign in</h1><p class=sub>GOG Automatic Downloader</p>" + err +
                 "<form method=post action=login>"
-                "<label>Username<input type=text name=username required autofocus autocomplete=username></label>"
-                "<label>Password<input type=password name=password required autocomplete=current-password></label>"
-                "<p><button>Sign in</button></p></form></section>")
-    return page(body, poll=False)
+                "<label class=field>Username<input type=text name=username required autofocus autocomplete=username></label>"
+                "<label class=field>Password<input type=password name=password required autocomplete=current-password></label>"
+                "<button class='primary block' style='margin-top:6px'>Sign in</button></form>")
+    return page("<main class=auth><div class=card><div class=logo>" + LOGO + "</div>" + body
+                + "<p class=foot>" + esc(VERSION.replace("-mk", " mk")) + "</p></div></main>", poll=False)
 
 
 class Handler(BaseHTTPRequestHandler):

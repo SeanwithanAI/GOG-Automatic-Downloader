@@ -6,7 +6,7 @@
 
 **Automatic, self-hosted backups of your GOG library as clean 7z files, on TrueNAS or Docker**
 
-![Version](https://img.shields.io/badge/version-2026--12--05%20mk2-a96cf0)
+![Version](https://img.shields.io/badge/version-2026--12--05%20mk3-a96cf0)
 ![Python](https://img.shields.io/badge/python-3.13%20·%20stdlib%20only-3776AB)
 ![TrueNAS SCALE](https://img.shields.io/badge/TrueNAS%20SCALE-24.10%2B-0095D5)
 ![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fseanwithanai%2Fgog--automatic--downloader-2496ED)
@@ -63,7 +63,7 @@ It's a single Python file using only the Python standard library, plus 7-Zip. It
   - **No leftovers.** Half-downloaded files and half-made 7z files are removed after a failure, a stop, a crash or a restart. A 7z only appears under its real name once it's complete.
   - **Every 7z is checked** after packing. A damaged one is deleted and retried next sync (can be turned off for speed).
 - **Its own sign-in.** The first visit asks you to create a username and password; after that the page needs a sign-in, which lasts 30 days per device. Change the username or password any time from **Account**.
-- **Works on phones.** The page fits any screen.
+- **Modern dashboard.** Live status and progress, library stats, search and filters (Archived / Pending / Errors), toggle switches, and automatic light and dark mode. Works on phones, tablets and desktops.
 
 ## Installation
 
@@ -194,6 +194,7 @@ docs/                logo and README screenshots
 
 | Version | Notes |
 |---|---|
+| **2026-12-05 mk3** | **New look.** Redesigned dashboard: a top bar with live status, a status card with progress and stats (games, 7z files, archived size, free space), a searchable library with filters for Archived, Pending and Errors, settings with toggle switches, and a refreshed sign-in page. Follows your device's light or dark mode, and is laid out for phones. The page refreshes itself when a sync finishes. |
 | **2026-12-05 mk2** | **Safety checks.** Syncing pauses with a clear red message if the games, config or staging folder isn't really connected to your NAS (for example a volume line missing `:/archive`) or can't be written to, so files never end up hidden inside the app. Room check before every download, a free-space reserve you choose (20 GB by default), a clean stop when a disk fills up, no partial files left behind after failures or restarts, a check of every new 7z, and only one old copy per game in `_Previous`. The status card shows free space out of total. |
 | **2026-12-05 mk1** | **Proper sign-in for the web page.** The first visit asks you to create a username and password; after that you sign in (lasts 30 days per device), with **Sign out** and **Change username or password** under **Account**. Passwords are scrypt-hashed, wrong guesses are limited, and `GOGA_RESET_LOGIN` resets a forgotten password. `GOGA_PASSWORD` is no longer used; you can remove it from your YAML. |
 | **2026-12-05** | First release. GOG sign-in from the web page; daily or one-click syncs; Windows, Linux and macOS each in their own `Title (Year) Platform.7z`; DLC inside each game's 7z; optional Extras 7z; update detection by fingerprint; per-game year correction with instant renaming; keep or replace old versions; resumable downloads; password-protected page; ready-made image with one-click TrueNAS updates. |
