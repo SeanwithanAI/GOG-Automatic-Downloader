@@ -6,7 +6,7 @@
 
 **Automatic, self-hosted backups of your GOG library as clean 7z files, on TrueNAS or Docker**
 
-![Version](https://img.shields.io/badge/version-2026--12--05%20mk3-a96cf0)
+![Version](https://img.shields.io/badge/version-2026--12--05%20mk4-a96cf0)
 ![Python](https://img.shields.io/badge/python-3.13%20·%20stdlib%20only-3776AB)
 ![TrueNAS SCALE](https://img.shields.io/badge/TrueNAS%20SCALE-24.10%2B-0095D5)
 ![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fseanwithanai%2Fgog--automatic--downloader-2496ED)
@@ -48,6 +48,8 @@ It's a single Python file using only the Python standard library, plus 7-Zip. It
 - **Clean names.** `Title (Year).7z` for Windows; other platforms add `Linux` or `macOS` after the year. Characters Windows and SMB shares don't allow (`:` `?` `"` …) are swapped or dropped, and ™ and ® are removed.
 - **Every platform you want.** Windows, Linux and macOS each get their own 7z. Turn each one on or off.
 - **DLC included.** Each DLC goes inside the game's 7z, in a `DLC/<name>` folder.
+- **Install and save-file notes in every 7z.** Each archive contains `README - Install and saves.txt`: the files in it, step-by-step install instructions for that platform (including the Linux commands and what to try if an installer won't start), how to install DLC, and where the game keeps its save files. Save locations come from [PCGamingWiki](https://www.pcgamingwiki.com) when it has them; otherwise the notes list the usual places and link to the game's page. Linux installers are stored ready to run.
+- **Add notes without downloading again.** **Add notes to existing 7z files** puts the notes into archives made before this feature, without re-downloading anything. **Re-download** (⤓ on a game) fetches a fresh copy of one game and rebuilds its 7z files.
 - **Extras (optional).** Soundtracks, manuals and wallpapers go in a separate `Extras` 7z.
 - **Only what changed.** Each archive remembers a fingerprint of GOG's file list (names, versions, sizes). When a game is patched, only the affected platform is downloaded and packed again.
 - **Fix the year.** GOG sometimes lists a re-release year. Type the right one in the Library table and the existing 7z files are renamed immediately.
@@ -155,7 +157,7 @@ The year comes from the release date on GOG's store page, or from the game's own
 - **Your GOG password never passes through the app.** You sign in on GOG's own page, using the same sign-in flow as GOG Galaxy and the other open-source downloaders. The app keeps only a renewable token, in `config/token.json` (readable only by the app).
 - **The token goes only to GOG's API servers.** Download redirects are followed by hand, so the token is never sent to the download CDN.
 - **The web page** has its own account. Passwords are stored only as scrypt hashes, and sign-ins as hashed random tokens, so even a copy of `config/auth.json` can't be used to sign in. Sign-in cookies are `HttpOnly` and `SameSite=Strict`, five wrong passwords lock that device out for 15 minutes, and requests from other sites are refused.
-- **No telemetry.** The app talks only to GOG.
+- **No telemetry.** The app talks only to GOG, and to PCGamingWiki to look up save locations (it sends only the game's GOG ID). Turn off **Look up save locations** in **Settings** to keep it to GOG only.
 - **Keep it on your LAN.** Don't forward port 8765 to the internet; use a VPN such as Tailscale to reach it from away.
 
 ## Backups
@@ -170,6 +172,7 @@ Snapshot the **`config`** dataset: it holds your settings, the web account, the 
 | A game says **Not enough space … Skipped** | Free up space, or lower **Always leave … GB free** in **Settings**. It's retried on the next sync. |
 | Log says **STOPPED: disk full** | A disk filled up mid-download. Partial files were removed. Free up space and sync again. |
 | A game says **failed its check** | The new 7z was damaged, so it was deleted. It's retried next sync; if it keeps happening, check the pool's health in **Storage**. |
+| A Linux `.sh` installer says **Permission denied** | Run `chmod +x "<installer>.sh"` first, or start it with `bash "<installer>.sh"`. The game's `README - Install and saves.txt` has the exact commands, plus how to unpack the game without the installer. |
 | Forgot the page's username or password | **Edit** the app, add `GOGA_RESET_LOGIN: "<today's date>"` under `environment:`, **Save**, then open the page and create a new account. Nothing else is lost. |
 | **Too many wrong tries** | Wait 15 minutes, or restart the app. |
 | Won't start: **Permission denied** in the log | The datasets need the **Apps** preset, or the `apps` user with Modify access. |
@@ -194,6 +197,7 @@ docs/                logo and README screenshots
 
 | Version | Notes |
 |---|---|
+| **2026-12-05 mk4** | **Install and save-file notes.** Every new 7z includes `README - Install and saves.txt` with the files, install steps for its platform (Linux commands and fallbacks included), DLC steps and the game's save-file locations from PCGamingWiki. **Add notes to existing 7z files** updates older archives without downloading anything again, and a **Re-download** button rebuilds one game from scratch. Linux `.sh` installers are now saved ready to run (previously they needed `chmod +x`). New setting: **Look up save locations**. |
 | **2026-12-05 mk3** | **New look.** Redesigned dashboard: a top bar with live status, a status card with progress and stats (games, 7z files, archived size, free space), a searchable library with filters for Archived, Pending and Errors, settings with toggle switches, and a refreshed sign-in page. Follows your device's light or dark mode, and is laid out for phones. The page refreshes itself when a sync finishes. |
 | **2026-12-05 mk2** | **Safety checks.** Syncing pauses with a clear red message if the games, config or staging folder isn't really connected to your NAS (for example a volume line missing `:/archive`) or can't be written to, so files never end up hidden inside the app. Room check before every download, a free-space reserve you choose (20 GB by default), a clean stop when a disk fills up, no partial files left behind after failures or restarts, a check of every new 7z, and only one old copy per game in `_Previous`. The status card shows free space out of total. |
 | **2026-12-05 mk1** | **Proper sign-in for the web page.** The first visit asks you to create a username and password; after that you sign in (lasts 30 days per device), with **Sign out** and **Change username or password** under **Account**. Passwords are scrypt-hashed, wrong guesses are limited, and `GOGA_RESET_LOGIN` resets a forgotten password. `GOGA_PASSWORD` is no longer used; you can remove it from your YAML. |

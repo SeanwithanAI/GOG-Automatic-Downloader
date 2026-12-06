@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2026-12-05-mk3"
+VERSION = "2026-12-05-mk4"
 
 CONFIG_DIR = os.environ.get("GOGA_CONFIG", "/config")
 STAGING_DIR = os.environ.get("GOGA_STAGING", "/staging")
@@ -71,6 +71,7 @@ DEFAULT_SETTINGS = {
     "schedule_hour": 3,
     "reserve_gb": 20,
     "verify_archives": True,
+    "lookup_saves": True,
 }
 
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
@@ -390,7 +391,7 @@ def installers(item, os_key, wanted_lang, subdir):
             continue
         for f in (entry[1] or {}).get(os_key) or []:
             out.append({"url": f["manualUrl"], "name": f.get("name", ""), "version": f.get("version") or "",
-                        "size": f.get("size", ""), "subdir": subdir})
+                        "size": f.get("size", ""), "subdir": subdir, "os": os_key})
     return out
 
 
@@ -486,6 +487,8 @@ def download(f, dest_dir):
             if total and got != total:
                 raise IOError("incomplete download (%d of %d bytes)" % (got, total))
             os.replace(part, path)
+            if f.get("os") == "linux" and path.lower().endswith((".sh", ".run")):
+                os.chmod(path, 0o755)  # GOG's Linux installers must be executable to run
             return path
         except InterruptedError:
             raise
@@ -668,8 +671,303 @@ def clean_leftovers():
         log("Cleaned up %d leftover item(s) from an interrupted run" % removed)
 
 
+# ----------------------------------------------------------------- install notes + save locations
+NOTES_NAME = "README - Install and saves.txt"
+NOTES_VERSION = 1
+PCGW = os.environ.get("GOGA_PCGW_URL", "https://www.pcgamingwiki.com")
+
+# PCGamingWiki writes paths with {{p|...}} placeholders; turn them into something a person can follow.
+PCGW_PLACEHOLDERS = {
+    "game": "<game install folder>", "uid": "<user ID>", "username": "<your user name>", "steam": "<Steam folder>",
+    "hkcu": "HKEY_CURRENT_USER", "hklm": "HKEY_LOCAL_MACHINE", "wow64": "WOW6432Node",
+    "userprofile": "%USERPROFILE%", "userprofile\\documents": "%USERPROFILE%\\Documents",
+    "userprofile\\appdata\\locallow": "%USERPROFILE%\\AppData\\LocalLow", "appdata": "%APPDATA%",
+    "localappdata": "%LOCALAPPDATA%", "programdata": "%PROGRAMDATA%", "public": "%PUBLIC%",
+    "windir": "%WINDIR%", "programfiles": "%PROGRAMFILES%",
+    "linuxhome": "~", "xdgdatahome": "~/.local/share", "xdgconfighome": "~/.config",
+    "osxhome": "~", "home": "~",
+}
+SAVE_PLATFORMS = {"windows": "Windows", "linux": "Linux", "os x": "macOS", "macos": "macOS", "mac os": "macOS"}
+
+
+def _split_template(body):
+    """Split template arguments on top-level | (ignores | inside nested {{ }} and [[ ]])."""
+    parts, depth, cur, i = [], 0, "", 0
+    while i < len(body):
+        two = body[i:i + 2]
+        if two in ("{{", "[["):
+            depth += 1
+            cur += two
+            i += 2
+            continue
+        if two in ("}}", "]]"):
+            depth -= 1
+            cur += two
+            i += 2
+            continue
+        if body[i] == "|" and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += body[i]
+        i += 1
+    parts.append(cur)
+    return parts
+
+
+def _clean_path(text):
+    text = re.sub(r"<ref[^>]*?/>|<ref[^>]*>.*?</ref>", "", text, flags=re.S)
+    text = re.sub(r"\{\{\s*p\s*\|\s*([^}]+?)\s*\}\}", lambda m: PCGW_PLACEHOLDERS.get(m.group(1).lower(), "<" + m.group(1) + ">"), text)
+    text = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]*)\]\]", r"\1", text)
+    text = re.sub(r"\{\{[^{}]*\}\}", "", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_save_locations(wikitext):
+    """Pull {{Game data/saves|Platform|path|path...}} entries out of a PCGamingWiki article."""
+    found = {}
+    for m in re.finditer(r"\{\{\s*Game data/saves\s*\|", wikitext or ""):
+        start, depth, i = m.end(), 1, m.end()
+        while i < len(wikitext) and depth:
+            if wikitext.startswith("{{", i):
+                depth += 1
+                i += 2
+            elif wikitext.startswith("}}", i):
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        args = _split_template(wikitext[start:i - 2])
+        plat = SAVE_PLATFORMS.get(args[0].strip().lower()) if args else None
+        if not plat:
+            continue
+        paths = [p for p in (_clean_path(a) for a in args[1:]) if p]
+        for p in paths:
+            if p not in found.setdefault(plat, []):
+                found[plat].append(p)
+    return found
+
+
+def pcgw_link(gid):
+    return PCGW + "/api/gog.php?page=" + str(gid)
+
+
+def lookup_saves(gid):
+    """Best effort: find the game's PCGamingWiki article by GOG ID and read its save locations."""
+    base = PCGW + "/w/api.php?"
+    q = urllib.parse.urlencode({"action": "cargoquery", "format": "json", "tables": "Infobox_game",
+                                "fields": "Infobox_game._pageID=PageID,Infobox_game._pageName=Page",
+                                "where": 'Infobox_game.GOGcom_ID HOLDS "%s"' % gid})
+    rows = (http_json(base + q, retries=2) or {}).get("cargoquery") or []
+    if not rows:
+        return {"page": "", "paths": {}}
+    info = rows[0].get("title") or {}
+    q = urllib.parse.urlencode({"action": "parse", "format": "json", "pageid": info.get("PageID", ""), "prop": "wikitext"})
+    data = http_json(base + q, retries=2) or {}
+    text = ((data.get("parse") or {}).get("wikitext") or {}).get("*", "")
+    page = info.get("Page", "")
+    return {"page": PCGW + "/wiki/" + urllib.parse.quote(page.replace(" ", "_")) if page else "",
+            "paths": parse_save_locations(text)}
+
+
+def get_saves(gid, settings):
+    """Cached per game; looked up again after 30 days, or right away if the last try failed."""
+    if not settings.get("lookup_saves", True):
+        return None
+    g = get_state()["games"].get(str(gid), {})
+    cached = g.get("saves")
+    if cached and cached.get("ok") and time.time() - cached.get("at", 0) < 30 * 86400:
+        return cached
+    try:
+        res = lookup_saves(gid)
+        res.update(ok=True, at=time.time())
+    except Exception as e:
+        log("  Couldn't reach PCGamingWiki for save locations (%s); the notes will link to it instead" % e)
+        res = {"ok": False, "at": time.time(), "page": "", "paths": {}}
+    update_game(gid, saves=res)
+    return res
+
+
+def _pretty_list(items):
+    return "\n".join("    " + i for i in items) if items else "    (none)"
+
+
+def notes_text(title, year, key, gid, relpaths, versions, saves):
+    rel = sorted(relpaths, key=lambda p: (p.count("/"), p.lower()))
+    top = [p for p in rel if "/" not in p and p != NOTES_NAME]
+    dlc_dirs = sorted({p.split("/")[1] for p in rel if p.startswith("DLC/") and p.count("/") >= 2})
+    name = clean_title(title) + (" (" + str(year) + ")" if year else "")
+    line = "=" * 64
+    out = [name + " - " + LABEL.get(key, key), line,
+           "Downloaded from GOG on " + datetime.now().strftime("%Y-%m-%d") + " by GOG Automatic Downloader."]
+    if versions:
+        out.append("Installer version: " + ", ".join(sorted(set(v for v in versions if v))))
+    out += ["", "FILES IN THIS ARCHIVE", _pretty_list([p for p in rel if p != NOTES_NAME]), ""]
+
+    out += ["HOW TO INSTALL", "-" * 14]
+    if key == "windows":
+        exes = [p for p in top if p.lower().endswith(".exe")]
+        out += ["1. Extract this 7z into a folder.",
+                "2. Run " + (exes[0] if exes else "the setup_....exe file") + ".",
+                "   Keep any .bin files in the same folder: the installer reads them automatically.",
+                "3. Follow the installer. GOG Galaxy is not needed."]
+        if dlc_dirs:
+            out.append("4. DLC: after the game is installed, run the setup file in each DLC folder\n"
+                       "   (" + ", ".join(dlc_dirs) + ") and install it into the same game folder.")
+        out += ["", "On Linux instead? Run the .exe with Wine, Proton (Steam > Add a Non-Steam Game),",
+                "Lutris or Heroic. Or extract the files with: innoextract --gog \"" + (exes[0] if exes else "setup.exe") + "\""]
+    elif key == "linux":
+        sh = [p for p in top if p.lower().endswith(".sh")]
+        f = sh[0] if sh else "<installer>.sh"
+        out += ["1. Extract this 7z into a folder, then open a terminal in that folder.",
+                "2. Make the installer runnable (extracting usually removes this permission):",
+                "       chmod +x \"" + f + "\"",
+                "3. Run it:",
+                "       ./\"" + f + "\"",
+                "   It installs to ~/GOG Games/ by default and adds a menu shortcut.",
+                "   Start the game from the menu, or with start.sh inside the install folder.",
+                "",
+                "If the installer won't open or fails:",
+                "   - Run it with bash instead:  bash \"" + f + "\"",
+                "   - Or skip the installer and unpack the game directly (works for most GOG games):",
+                "       unzip \"" + f + "\" \"data/noarch/*\" -d \"" + clean_title(title) + "\"",
+                "     then run:  \"" + clean_title(title) + "/data/noarch/start.sh\"",
+                "   - Missing libraries? Older games may need 32-bit libraries",
+                "     (on Arch: enable [multilib] and install lib32-* packages; check PCGamingWiki below)."]
+        if dlc_dirs:
+            out.append("DLC: install the game first, then run each DLC's .sh (in " + ", ".join(dlc_dirs)
+                       + ") the same way and point it at the same game folder.")
+    elif key == "mac":
+        out += ["1. Extract this 7z.",
+                "2. Open the .pkg file (or the .dmg, then drag the app to Applications).",
+                "3. If macOS blocks it, right-click the installer and choose Open."]
+        if dlc_dirs:
+            out.append("4. DLC: install the game first, then open each DLC's .pkg.")
+    else:
+        out += ["Bonus content (soundtracks, manuals, artwork, etc.). Nothing to install:",
+                "extract the 7z and open the files. Zipped extras can be extracted the same way."]
+
+    out += ["", "SAVE FILES", "-" * 10]
+    paths = (saves or {}).get("paths") or {}
+    want = {"windows": "Windows", "linux": "Linux", "mac": "macOS"}.get(key)
+    order = ([want] if want in paths else []) + [p for p in ("Windows", "Linux", "macOS") if p in paths and p != want]
+    if order:
+        for plat in order:
+            out.append(plat + ":")
+            out += ["    " + p for p in paths[plat]]
+        out += ["", "%USERPROFILE%, %APPDATA% etc. can be pasted into the Windows File Explorer address bar.",
+                "On Linux, ~ is your home folder; folders starting with . are hidden (Ctrl+H shows them).",
+                "Source: PCGamingWiki, which can be incomplete. Always back up saves before reinstalling."]
+    else:
+        out += ["Not found automatically. Most games save in one of these:",
+                "    Windows: %USERPROFILE%\\Documents, %APPDATA%, %LOCALAPPDATA%,",
+                "             %USERPROFILE%\\AppData\\LocalLow, or the game's install folder",
+                "    Linux:   ~/.local/share, ~/.config, or the game's install folder"]
+    out += ["More details: " + ((saves or {}).get("page") or pcgw_link(gid)), ""]
+    return "\r\n".join("\n".join(out).split("\n"))
+
+
+def write_notes(folder, title, year, key, gid, versions, settings):
+    rel = []
+    for root, _, files in os.walk(folder):
+        for f in files:
+            rel.append(os.path.relpath(os.path.join(root, f), folder).replace(os.sep, "/"))
+    text = notes_text(title, year, key, gid, rel, versions, get_saves(gid, settings))
+    with open(os.path.join(folder, NOTES_NAME), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def archive_listing(path):
+    sevenz = find_7z()
+    r = subprocess.run([sevenz, "l", "-slt", "-ba", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise RuntimeError("couldn't read " + os.path.basename(path))
+    names = []
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("Path = "):
+            names.append(line[7:].replace("\\", "/"))
+    return names
+
+
+def add_notes_to_archive(gid, g, key, a, settings):
+    """Put (or replace) the notes file inside an existing 7z without downloading the game again."""
+    path = os.path.join(ARCHIVE_DIR, a["file"])
+    size = os.path.getsize(path)
+    reserve = int(settings.get("reserve_gb", 0)) * GIB
+    # 7-Zip rewrites the archive into a temporary copy (kept in staging), then swaps it in.
+    if free_bytes(STAGING_DIR) < size + STAGING_MARGIN or (
+            same_disk(STAGING_DIR, ARCHIVE_DIR) and free_bytes(ARCHIVE_DIR) < size + STAGING_MARGIN + reserve):
+        raise SpaceError("Not enough space to add notes to %s (needs about %s free). Skipped."
+                         % (a["file"], human(size)))
+    work = os.path.join(STAGING_DIR, "notes-" + str(gid) + "-" + key)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    try:
+        rel = [p for p in archive_listing(path) if p != NOTES_NAME]
+        text = notes_text(g.get("title", ""), g.get("year_override") or g.get("year"), key, gid, rel,
+                          [], get_saves(gid, settings))
+        with open(os.path.join(work, NOTES_NAME), "w", encoding="utf-8") as f:
+            f.write(text)
+        r = subprocess.run([find_7z(), "a", "-t7z", "-mx0", "-y", "-bd", "-w" + work, path, NOTES_NAME],
+                           cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("7z couldn't update %s: %s" % (a["file"], err[-1] if err else r.returncode))
+        if settings.get("verify_archives", True):
+            t = subprocess.run([find_7z(), "t", "-y", "-bd", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if t.returncode != 0:
+                raise RuntimeError(a["file"] + " failed its check after adding the notes. Use Re-download on this game.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_add_notes():
+    if not sync_lock.acquire(blocking=False):
+        log("Busy with a sync; try again when it finishes")
+        return
+    stop_flag.clear()
+    try:
+        probs = folder_problems()
+        if probs:
+            for pr in probs:
+                log("NOT RUNNING: " + pr)
+            return
+        settings = get_settings()
+        st = get_state()
+        jobs = [(gid, g, k, a) for gid, g in st["games"].items() for k, a in (g.get("archives") or {}).items()
+                if a.get("notes") != NOTES_VERSION and os.path.exists(os.path.join(ARCHIVE_DIR, a.get("file", "")))]
+        log("Adding install notes to %d 7z file(s) (nothing is downloaded again)" % len(jobs))
+        status.update(state="running", games_total=len(jobs), games_done=0, done=0, total=0)
+        done = 0
+        for gid, g, key, a in jobs:
+            if stop_flag.is_set():
+                log("Stopped by user")
+                break
+            status.update(game="Adding notes: " + (g.get("title") or ""), file=a["file"])
+            try:
+                add_notes_to_archive(gid, g, key, a, settings)
+                with file_lock:
+                    st2 = get_state()
+                    arc = st2["games"][gid]["archives"][key]
+                    arc.update(notes=NOTES_VERSION, size=os.path.getsize(os.path.join(ARCHIVE_DIR, arc["file"])))
+                    save_json(STATE_FILE, st2)
+                done += 1
+            except Exception as e:
+                log("  " + str(e))
+            status["games_done"] += 1
+        log("Install notes added to %d of %d 7z file(s)" % (done, len(jobs)))
+    finally:
+        try:
+            clean_leftovers()
+        except Exception:
+            pass
+        status.update(state="idle", game="", file="", done=0, total=0)
+        sync_lock.release()
+
+
 # ----------------------------------------------------------------- sync
-def process_game(product, settings):
+def process_game(product, settings, force=False):
     gid = str(product["id"])
     title = product.get("title") or "Unknown"
     status.update(game=title, file="", done=0, total=0)
@@ -698,7 +996,7 @@ def process_game(product, settings):
         prev = archives.get(key) or {}
         old_path = os.path.join(ARCHIVE_DIR, prev.get("file", "")) if prev.get("file") else ""
 
-        if prev.get("sig") == sig and old_path and os.path.exists(old_path):
+        if not force and prev.get("sig") == sig and old_path and os.path.exists(old_path):
             if prev["file"] != name:  # title or year changed: just rename
                 os.replace(old_path, final)
                 log("  Renamed %s -> %s" % (prev["file"], name))
@@ -713,6 +1011,7 @@ def process_game(product, settings):
         try:
             for f in files:
                 download(f, os.path.join(work, f["subdir"]) if f["subdir"] else work)
+            write_notes(work, title, year, key, gid, [f["version"] for f in files], settings)
             status.update(file="Packing " + name)
             make_archive(work, final, settings["keep_previous"], settings.get("verify_archives", True))
             if old_path and os.path.exists(old_path) and os.path.abspath(old_path) != os.path.abspath(final):
@@ -721,7 +1020,7 @@ def process_game(product, settings):
                 else:
                     os.remove(old_path)
             archives[key] = {"file": name, "sig": sig, "updated": datetime.now().strftime("%Y-%m-%d"),
-                             "size": os.path.getsize(final)}
+                             "size": os.path.getsize(final), "notes": NOTES_VERSION}
             update_game(gid, archives=archives)
             log("  Saved " + name)
         finally:
@@ -729,7 +1028,7 @@ def process_game(product, settings):
     shutil.rmtree(os.path.join(STAGING_DIR, gid), ignore_errors=True)
 
 
-def run_sync(only=None):
+def run_sync(only=None, force=False):
     if not sync_lock.acquire(blocking=False):
         log("A sync is already running")
         return
@@ -743,7 +1042,7 @@ def run_sync(only=None):
         clean_leftovers()
         settings = get_settings()
         status.update(state="running", game="Reading your GOG library", file="", done=0, total=0)
-        log("Sync started" + (" (one game)" if only else ""))
+        log("Sync started" + (" (re-downloading one game)" if force else " (one game)" if only else ""))
         library = fetch_library()
         if only:
             library = [p for p in library if str(p["id"]) == str(only)]
@@ -762,7 +1061,7 @@ def run_sync(only=None):
                 break
             log(p.get("title", str(p["id"])))
             try:
-                process_game(p, settings)
+                process_game(p, settings, force)
             except InterruptedError:
                 log("Stopped by user")
                 break
@@ -803,8 +1102,8 @@ def run_sync(only=None):
         sync_lock.release()
 
 
-def start_sync(only=None):
-    threading.Thread(target=run_sync, args=(only,), daemon=True).start()
+def start_sync(only=None, force=False):
+    threading.Thread(target=run_sync, args=(only, force), daemon=True).start()
 
 
 def scheduler():
@@ -907,6 +1206,7 @@ a{color:var(--acc)}
 .card h2{font-size:15px;margin:0;letter-spacing:-.01em}
 .card .sub{color:var(--dim);font-size:13px;margin:2px 0 0}
 .head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.head>.ico+div{flex:1;min-width:0}
 .ico{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;background:var(--accsoft);color:var(--acc)}
 .ico svg{width:18px;height:18px}
 /* buttons */
@@ -975,7 +1275,7 @@ input.tg:focus-visible{box-shadow:0 0 0 3px var(--accsoft)}
 .seg button{background:transparent;color:var(--dim);padding:5px 10px;font-size:12.5px;border-radius:7px}
 .seg button.on{background:var(--card);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.25)}
 .games{display:grid}
-.game{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:14px;align-items:center;padding:12px 4px;border-top:1px solid var(--line)}
+.game{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:14px;align-items:center;padding:12px 4px;border-top:1px solid var(--line)}
 .game:first-child{border-top:0}
 .game .t{font-weight:600;overflow:hidden;text-overflow:ellipsis}
 .game .err{color:var(--bad);font-size:12.5px;margin-top:2px}
@@ -985,7 +1285,7 @@ input.tg:focus-visible{box-shadow:0 0 0 3px var(--accsoft)}
 .tag.none{border-style:dashed}
 .yr{display:flex;gap:6px;align-items:center}
 .yr input{width:70px;padding:6px 8px;text-align:center}
-@media(max-width:640px){.game{grid-template-columns:1fr auto}.game .yr{grid-column:1;grid-row:2}.tools input{width:100%}.tools{width:100%}}
+@media(max-width:640px){.game{grid-template-columns:1fr auto auto}.game>div:first-child{grid-column:1/-1}.game .yr{grid-column:1}.tools input{width:100%}.tools{width:100%}}
 .empty{color:var(--dim);text-align:center;padding:26px 10px}
 @media(max-width:560px){.hero .head>div:first-child{flex-basis:100%}.hero .head form,.hero .head form button{width:100%}.top .pill{display:none}.top .in{padding:10px 14px}.wrap{padding:16px 12px 40px}.card{padding:16px}}
 /* log */
@@ -1018,6 +1318,8 @@ ICONS = {
     "games": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='2' y='6' width='20' height='12' rx='4'/><path d='M6 12h4M8 10v4'/><circle cx='15.5' cy='11' r='.8' fill='currentColor'/><circle cx='17.5' cy='13' r='.8' fill='currentColor'/></svg>",
     "log": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round'><path d='M4 6h16M4 12h16M4 18h10'/></svg>",
     "link": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7'/><path d='M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7'/></svg>",
+    "download": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3v12'/><path d='m7 10 5 5 5-5'/><path d='M5 21h14'/></svg>",
+    "doc": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z'/><path d='M14 3v6h6M8 13h8M8 17h6'/></svg>",
     "warn": "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/><path d='M12 9v4M12 17h.01'/></svg>",
 }
 
@@ -1147,7 +1449,11 @@ def render_home(msg=""):
             "<button class='ghost sm'>Set</button></form>"
             "<form method=post action=sync><input type=hidden name=id value='" + esc(gid) + "'>"
             "<button class='ghost sm' title='Sync just this game'" + (" disabled" if probs else "") + ">" + ICONS["sync"] + "</button></form>"
-            "</div>")
+            + ("<form method=post action=sync onsubmit=\"return confirm('Download this game again from GOG and rebuild its 7z files?')\">"
+               "<input type=hidden name=id value='" + esc(gid) + "'><input type=hidden name=force value=1>"
+               "<button class='ghost sm' title='Re-download this game and rebuild its 7z files'" + (" disabled" if probs else "") + ">"
+               + ICONS["download"] + "</button></form>" if arch else "<span></span>")
+            + "</div>")
     n_err = sum(1 for _, g in games if g.get("error"))
     n_miss = sum(1 for _, g in games if not g.get("error") and not g.get("archives"))
     out.append(
@@ -1201,10 +1507,25 @@ def render_home(msg=""):
         "<label class=field>Always leave free on the games folder<span class=inline>"
         "<input type=number min=0 max=100000 name=reserve_gb value='" + esc(s.get("reserve_gb", 20)) + "' class=num> GB</span></label>"
         + toggle("verify_archives", s.get("verify_archives", True), "Check each 7z", "Slower, catches damaged files") + "</div>"
+        "<div class=group><b>Install notes</b>"
+        + toggle("lookup_saves", s.get("lookup_saves", True), "Look up save locations",
+                 "Asks PCGamingWiki using the game's GOG ID; off = notes link there instead") + "</div>"
         "<div class=group><b>Schedule</b>"
         + toggle("schedule_enabled", s["schedule_enabled"], "Sync automatically every day")
         + "<label class=field>Time<select name=schedule_hour>" + hours + "</select></label></div>"
         "<button class='primary block' style='margin-top:6px'>Save settings</button></form></section>")
+
+    # tools
+    missing_notes = sum(1 for _, g in games for a in (g.get("archives") or {}).values() if a.get("notes") != NOTES_VERSION)
+    out.append(
+        "<section class=card><div class=head><span class=ico>" + ICONS["doc"] + "</span>"
+        "<div><h2>Install notes</h2><p class=sub>Every 7z includes “" + esc(NOTES_NAME) + "”</p></div></div>"
+        + ("<p class=sub style='margin:0 0 12px'>" + str(missing_notes) + " existing 7z file" + ("s don't" if missing_notes != 1 else " doesn't")
+           + " have it yet. Adding it doesn't download anything again.</p>"
+           "<form method=post action=add-notes><button class='ghost block'" + (" disabled" if probs else "") + ">"
+           + ICONS["doc"] + "Add notes to existing 7z files</button></form>"
+           if missing_notes else "<p class=sub style='margin:0'>All your 7z files have it.</p>")
+        + "</section>")
 
     # account
     out.append(
@@ -1366,7 +1687,9 @@ class Handler(BaseHTTPRequestHandler):
                 log("Web account changed; other devices signed out")
                 return self.redirect("./", self.session_cookie(new_session()))
             elif path == "/sync":
-                start_sync(form.get("id"))
+                start_sync(form.get("id"), form.get("force") == "1" and bool(form.get("id")))
+            elif path == "/add-notes":
+                threading.Thread(target=run_add_notes, daemon=True).start()
             elif path == "/stop":
                 stop_flag.set()
                 log("Stopping after the current chunk...")
@@ -1380,7 +1703,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/settings":
                 s = get_settings()
                 s["platforms"] = {k: ("p_" + k) in form for k, _, _ in PLATFORMS}
-                for k in ("include_dlc", "include_extras", "keep_previous", "schedule_enabled", "verify_archives"):
+                for k in ("include_dlc", "include_extras", "keep_previous", "schedule_enabled", "verify_archives", "lookup_saves"):
                     s[k] = k in form
                 s["language"] = form.get("language", "English").strip() or "English"
                 s["schedule_hour"] = max(0, min(23, int(form.get("schedule_hour", 3))))
