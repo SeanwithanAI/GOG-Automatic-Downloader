@@ -19,7 +19,8 @@ COPY gog_archiver.py ./
 RUN mkdir -p /config /staging /archive && chown 568:568 /config /staging /archive
 
 ENV GOGA_CONFIG=/config GOGA_STAGING=/staging GOGA_ARCHIVE=/archive GOGA_PORT=8765 PYTHONDONTWRITEBYTECODE=1
-VOLUME ["/config", "/staging", "/archive"]
+# No VOLUME line on purpose: if a folder isn't mapped in the YAML, the app detects it and pauses
+# instead of quietly filling a hidden Docker volume.
 EXPOSE 8765
 USER 568:568
 

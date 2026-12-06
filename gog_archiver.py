@@ -8,6 +8,7 @@ Naming:  <Title> (<Year>).7z            Windows build
 
 Standard library only. Needs the 7z command (7zip package) on the PATH.
 """
+import errno
 import hashlib
 import hmac
 import html
@@ -28,7 +29,7 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2026-12-05-mk1"
+VERSION = "2026-12-05-mk2"
 
 CONFIG_DIR = os.environ.get("GOGA_CONFIG", "/config")
 STAGING_DIR = os.environ.get("GOGA_STAGING", "/staging")
@@ -68,6 +69,8 @@ DEFAULT_SETTINGS = {
     "keep_previous": False,
     "schedule_enabled": True,
     "schedule_hour": 3,
+    "reserve_gb": 20,
+    "verify_archives": True,
 }
 
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
@@ -489,28 +492,180 @@ def download(f, dest_dir):
         except AuthError:
             raise
         except Exception as e:
+            if is_disk_full(e):
+                raise DiskFullError("disk full while downloading %s" % f["name"])
             last_err = e
             log("  Download problem (%s), attempt %d of 4" % (e, attempt + 1))
             time.sleep(10 * (attempt + 1))
     raise RuntimeError("failed to download %s: %s" % (f["name"], last_err))
 
 
-def make_archive(src_dir, final_path, keep_previous):
+def move_to_previous(path):
+    """Keep only the newest replaced copy of each archive in _Previous, so old versions can't pile up."""
+    prev_dir = os.path.join(ARCHIVE_DIR, "_Previous")
+    os.makedirs(prev_dir, exist_ok=True)
+    stem = os.path.basename(path)[:-3]
+    for old in os.listdir(prev_dir):
+        if old.startswith(stem + " [replaced ") and old.endswith(".7z"):
+            os.remove(os.path.join(prev_dir, old))
+    shutil.move(path, os.path.join(prev_dir, stem + " [replaced " + datetime.now().strftime("%Y-%m-%d") + "].7z"))
+
+
+def make_archive(src_dir, final_path, keep_previous, verify=True):
     sevenz = find_7z()
     if not sevenz:
         raise RuntimeError("7z is not installed in the container")
     tmp = final_path + ".partial"
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    # -mx0 = store only: GOG installers are already compressed, so recompressing wastes hours for ~0% gain.
-    subprocess.run([sevenz, "a", "-t7z", "-mx0", "-y", "-bd", tmp, "."], cwd=src_dir, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    if os.path.exists(final_path) and keep_previous:
-        prev_dir = os.path.join(ARCHIVE_DIR, "_Previous")
-        os.makedirs(prev_dir, exist_ok=True)
-        stem = os.path.basename(final_path)[:-3]
-        shutil.move(final_path, os.path.join(prev_dir, stem + " [replaced " + datetime.now().strftime("%Y-%m-%d") + "].7z"))
-    os.replace(tmp, final_path)
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        # -mx0 = store only: GOG installers are already compressed, so recompressing wastes hours for ~0% gain.
+        r = subprocess.run([sevenz, "a", "-t7z", "-mx0", "-y", "-bd", tmp, "."], cwd=src_dir,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+            if free_bytes(ARCHIVE_DIR) < 64 * 1024 ** 2 or any("space" in l.lower() for l in err):
+                raise DiskFullError("disk full while packing " + os.path.basename(final_path))
+            raise RuntimeError("7z failed: " + (err[-1] if err else "exit code %d" % r.returncode))
+        if verify:
+            status.update(file="Checking " + os.path.basename(final_path))
+            t = subprocess.run([sevenz, "t", "-y", "-bd", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if t.returncode != 0:
+                raise RuntimeError("the new 7z failed its check, so it was deleted; it will be retried next sync")
+        if os.path.exists(final_path) and keep_previous:
+            move_to_previous(final_path)
+        os.replace(tmp, final_path)
+    except OSError as e:
+        if is_disk_full(e):
+            raise DiskFullError("disk full while packing " + os.path.basename(final_path))
+        raise
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+# ----------------------------------------------------------------- safety checks
+# Inside Docker, /archive, /config and /staging must be real folders on the NAS.
+# Without this check, a typo in the YAML makes the app quietly fill a hidden folder inside the app.
+IN_CONTAINER = os.path.exists("/.dockerenv") or os.environ.get("GOGA_REQUIRE_MOUNTS") == "1"
+GIB = 1024 ** 3
+STAGING_MARGIN = 256 * 1024 ** 2
+
+
+class SpaceError(Exception):
+    """Not enough room for one game; skip it and carry on with the others."""
+
+
+class DiskFullError(Exception):
+    """A disk actually filled up; stop the whole sync."""
+
+
+def _mount_roots():
+    roots = {}
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                parts = line.split(" ")
+                roots[parts[4].replace("\\040", " ")] = parts[3]
+    except OSError:
+        pass
+    return roots
+
+
+def folder_problems():
+    """Things that must be fixed before syncing. Empty list = all good."""
+    probs = []
+    roots = _mount_roots() if IN_CONTAINER else {}
+    for label, path in (("Games folder", ARCHIVE_DIR), ("Config folder", CONFIG_DIR), ("Staging folder", STAGING_DIR)):
+        if not os.path.isdir(path):
+            probs.append("%s (%s) doesn't exist." % (label, path))
+            continue
+        if IN_CONTAINER:
+            if not os.path.ismount(path):
+                probs.append("%s isn't connected to a folder on your NAS. In the app's YAML, its volume line "
+                             "must be <NAS path>:%s (both halves)." % (label, path))
+                continue
+            if path == ARCHIVE_DIR and re.search(r"/volumes/[^/]+/_data", roots.get(path, "")):
+                probs.append("Games folder is a hidden Docker volume, not a folder on your NAS. In the app's YAML, "
+                             "use <NAS path>:%s." % path)
+                continue
+        test = os.path.join(path, ".gad-write-test")
+        try:
+            with open(test, "w") as f:
+                f.write("ok")
+            os.remove(test)
+        except OSError as e:
+            probs.append("Can't write to the %s (%s): %s. Give the apps user Modify permission on it."
+                         % (label.lower(), path, e.strerror or e))
+    return probs
+
+
+def parse_size(text):
+    m = re.match(r"\s*([\d.,]+)\s*(B|KB|MB|GB|TB)\b", str(text or ""), re.I)
+    if not m:
+        return 0
+    mult = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": GIB, "TB": 1024 ** 4}[m.group(2).upper()]
+    return int(float(m.group(1).replace(",", "")) * mult)
+
+
+def free_bytes(path):
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 0
+
+
+def same_disk(a, b):
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def check_room(need, settings):
+    """Refuse to start a download that wouldn't fit, keeping the chosen reserve free on the games folder."""
+    if not need:
+        return
+    reserve = int(settings.get("reserve_gb", 0)) * GIB
+    need_archive = int(need * 1.02) + reserve
+    need_staging = int(need * 1.02) + STAGING_MARGIN
+    if same_disk(STAGING_DIR, ARCHIVE_DIR):
+        avail = free_bytes(ARCHIVE_DIR)
+        if avail < need_archive + need_staging:
+            raise SpaceError("Not enough space: needs %s (download + 7z) plus your %d GB reserve, %s free. Skipped."
+                             % (human(need * 2), settings.get("reserve_gb", 0), human(avail)))
+    else:
+        if free_bytes(STAGING_DIR) < need_staging:
+            raise SpaceError("Not enough space in staging: needs %s, %s free. Skipped."
+                             % (human(need), human(free_bytes(STAGING_DIR))))
+        if free_bytes(ARCHIVE_DIR) < need_archive:
+            raise SpaceError("Not enough space in the games folder: needs %s plus your %d GB reserve, %s free. Skipped."
+                             % (human(need), settings.get("reserve_gb", 0), human(free_bytes(ARCHIVE_DIR))))
+
+
+def is_disk_full(e):
+    return isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT)
+
+
+def clean_leftovers():
+    """Remove anything a crash or stop could leave behind."""
+    removed = 0
+    if os.path.isdir(STAGING_DIR):
+        for name in os.listdir(STAGING_DIR):
+            p = os.path.join(STAGING_DIR, name)
+            shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+            removed += 1
+    if os.path.isdir(ARCHIVE_DIR):
+        for root, _, files in os.walk(ARCHIVE_DIR):
+            for name in files:
+                if name.endswith(".7z.partial") or name == ".gad-write-test":
+                    try:
+                        os.remove(os.path.join(root, name))
+                        removed += 1
+                    except OSError:
+                        pass
+    if removed:
+        log("Cleaned up %d leftover item(s) from an interrupted run" % removed)
 
 
 # ----------------------------------------------------------------- sync
@@ -552,18 +707,17 @@ def process_game(product, settings):
             continue
 
         log("  %s: %s %s" % (LABEL[key], "updating" if prev else "downloading", "(%d file%s)" % (len(files), "" if len(files) == 1 else "s")))
+        check_room(sum(parse_size(f["size"]) for f in files), settings)
         work = os.path.join(STAGING_DIR, gid, key)
         shutil.rmtree(work, ignore_errors=True)
         try:
             for f in files:
                 download(f, os.path.join(work, f["subdir"]) if f["subdir"] else work)
             status.update(file="Packing " + name)
-            make_archive(work, final, settings["keep_previous"])
+            make_archive(work, final, settings["keep_previous"], settings.get("verify_archives", True))
             if old_path and os.path.exists(old_path) and os.path.abspath(old_path) != os.path.abspath(final):
                 if settings["keep_previous"]:
-                    prev_dir = os.path.join(ARCHIVE_DIR, "_Previous")
-                    os.makedirs(prev_dir, exist_ok=True)
-                    shutil.move(old_path, os.path.join(prev_dir, os.path.basename(old_path)))
+                    move_to_previous(old_path)
                 else:
                     os.remove(old_path)
             archives[key] = {"file": name, "sig": sig, "updated": datetime.now().strftime("%Y-%m-%d"),
@@ -581,6 +735,12 @@ def run_sync(only=None):
         return
     stop_flag.clear()
     try:
+        probs = folder_problems()
+        if probs:
+            for pr in probs:
+                log("NOT SYNCING: " + pr)
+            return
+        clean_leftovers()
         settings = get_settings()
         status.update(state="running", game="Reading your GOG library", file="", done=0, total=0)
         log("Sync started" + (" (one game)" if only else ""))
@@ -608,6 +768,16 @@ def run_sync(only=None):
                 break
             except AuthError:
                 raise
+            except DiskFullError as e:
+                update_game(p["id"], error="Disk full; nothing was kept. It will be retried next sync.")
+                log("  STOPPED: %s. Partial files were removed. Free up space, then sync again." % e)
+                break
+            except SpaceError as e:
+                failures += 1
+                update_game(p["id"], error=str(e))
+                log("  " + str(e))
+                status["games_done"] += 1
+                continue
             except Exception as e:
                 failures += 1
                 update_game(p["id"], error=str(e)[:300])
@@ -625,6 +795,10 @@ def run_sync(only=None):
         log("Sync failed: %s" % e)
         traceback.print_exc()
     finally:
+        try:
+            clean_leftovers()
+        except Exception:
+            pass
         status.update(state="idle", game="", file="", done=0, total=0)
         sync_lock.release()
 
@@ -707,6 +881,9 @@ pre{background:#0e1014;border-radius:8px;padding:10px;max-height:320px;overflow:
 .auth{max-width:400px;width:100%;margin:6vh auto 0}.auth label{display:block}.auth input{margin-top:4px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 details summary{cursor:pointer;color:var(--dim);margin:8px 0}
+.problem{border-color:var(--bad)}.problem ul{margin:6px 0;padding-left:20px}
+button[disabled]{opacity:.45;cursor:not-allowed}
+label.numrow{display:block;margin:6px 0}input.num{width:80px!important;display:inline-block;margin:0 4px;padding:4px 6px}
 .year{width:76px!important;padding:4px 6px!important}
 form.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
 ol{padding-left:20px}
@@ -747,19 +924,31 @@ def render_home(msg=""):
     if msg:
         parts.append("<div class=card>" + msg + "</div>")
 
+    probs = folder_problems()
+    if probs:
+        parts.append("<section class='card problem'><h2 class=bad>Syncing is paused</h2><ul>"
+                     + "".join("<li>" + esc(p) + "</li>" for p in probs)
+                     + "</ul><p class=dim>Fix it in Apps &gt; Installed &gt; gog-automatic-downloader &gt; Edit, "
+                       "then Save. Nothing will be downloaded until this message is gone.</p></section>")
+
     # status
-    try:
-        du = shutil.disk_usage(ARCHIVE_DIR)
-        space = "Archive free space: " + human(du.free)
-    except OSError:
-        space = "<span class=bad>Archive folder not found</span>"
+    def usage(path):
+        try:
+            du = shutil.disk_usage(path)
+            return human(du.free) + " free of " + human(du.total)
+        except OSError:
+            return "<span class=bad>not found</span>"
+    if same_disk(ARCHIVE_DIR, STAGING_DIR):
+        space = "Games folder: " + usage(ARCHIVE_DIR) + " (staging shares it)"
+    else:
+        space = "Games folder: " + usage(ARCHIVE_DIR) + " &middot; Staging: " + usage(STAGING_DIR)
     parts.append(
         "<section class=card><h2>Status: <span id=st>Idle</span></h2>"
         "<div id=game></div><div id=file class=dim></div><div class=bar><i id=pb></i></div>"
         "<div id=games class=dim></div>"
         "<p class=dim>Last finished sync: " + esc(st.get("last_sync") or "never") + " &middot; " + space
         + (" &middot; <span class=bad>7z missing</span>" if not sevenz else "") + "</p>"
-        "<form method=post action=sync class=inline><button id=runbtn>Sync now</button></form> "
+        "<form method=post action=sync class=inline><button id=runbtn" + (" disabled" if probs else "") + ">Sync now</button></form> "
         "<form method=post action=stop class=inline><button id=stopbtn class=ghost hidden>Stop</button></form>"
         "</section>")
 
@@ -788,8 +977,12 @@ def render_home(msg=""):
         "<section class=card><h2>Settings</h2><form method=post action=settings><div class=grid2>"
         "<div><b>Platforms</b>" + plat + "</div>"
         "<div><b>Content</b>" + cb("include_dlc", "Include DLC (inside each game's 7z)")
-        + cb("include_extras", "Extras as a separate \"Extras\" 7z") + cb("keep_previous", "Keep the old 7z when a game updates (moved to _Previous)")
+        + cb("include_extras", "Extras as a separate \"Extras\" 7z") + cb("keep_previous", "Keep the last old 7z when a game updates (in _Previous, one per game)")
         + "<label>Language <input type=text name=language value='" + esc(s["language"]) + "'></label></div>"
+        "<div><b>Space and safety</b>"
+        "<label class=numrow>Always leave <input class=num type=number min=0 max=100000 name=reserve_gb value='"
+        + esc(s.get("reserve_gb", 20)) + "'> GB free on the games folder</label>"
+        + cb("verify_archives", "Check each 7z after packing (slower, catches damaged files)") + "</div>"
         "<div><b>Schedule</b>" + cb("schedule_enabled", "Sync automatically every day")
         + "<label>At <select name=schedule_hour>" + hours + "</select></label></div>"
         "</div><p><button>Save settings</button></p></form></section>")
@@ -994,10 +1187,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/settings":
                 s = get_settings()
                 s["platforms"] = {k: ("p_" + k) in form for k, _, _ in PLATFORMS}
-                for k in ("include_dlc", "include_extras", "keep_previous", "schedule_enabled"):
+                for k in ("include_dlc", "include_extras", "keep_previous", "schedule_enabled", "verify_archives"):
                     s[k] = k in form
                 s["language"] = form.get("language", "English").strip() or "English"
                 s["schedule_hour"] = max(0, min(23, int(form.get("schedule_hour", 3))))
+                s["reserve_gb"] = max(0, min(100000, int(form.get("reserve_gb") or 0)))
                 save_json(SETTINGS_FILE, s)
                 log("Settings saved")
             elif path == "/year":
@@ -1013,12 +1207,10 @@ def main():
     for d in (CONFIG_DIR, STAGING_DIR):
         os.makedirs(d, exist_ok=True)
     # Leftovers from an interrupted run are useless: downloads restart cleanly.
-    for name in os.listdir(STAGING_DIR):
-        shutil.rmtree(os.path.join(STAGING_DIR, name), ignore_errors=True)
-    if os.path.isdir(ARCHIVE_DIR):
-        for name in os.listdir(ARCHIVE_DIR):
-            if name.endswith(".7z.partial"):
-                os.remove(os.path.join(ARCHIVE_DIR, name))
+    try:
+        clean_leftovers()
+    except OSError as e:
+        log("Couldn't clean leftovers: %s" % e)
     if RESET_LOGIN and os.path.exists(AUTH_FILE):
         if get_auth().get("reset_used") == RESET_LOGIN:
             log("GOGA_RESET_LOGIN was already used with this value; keeping the current account. "
@@ -1036,6 +1228,8 @@ def main():
         log("First run: open the page to create your account")
     if not find_7z():
         log("WARNING: 7z not found; archives cannot be made")
+    for pr in folder_problems():
+        log("WARNING: " + pr + " Syncing is paused until this is fixed.")
     threading.Thread(target=scheduler, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 

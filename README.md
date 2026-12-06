@@ -6,7 +6,7 @@
 
 **Automatic, self-hosted backups of your GOG library as clean 7z files, on TrueNAS or Docker**
 
-![Version](https://img.shields.io/badge/version-2026--12--05%20mk1-a96cf0)
+![Version](https://img.shields.io/badge/version-2026--12--05%20mk2-a96cf0)
 ![Python](https://img.shields.io/badge/python-3.13%20·%20stdlib%20only-3776AB)
 ![TrueNAS SCALE](https://img.shields.io/badge/TrueNAS%20SCALE-24.10%2B-0095D5)
 ![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fseanwithanai%2Fgog--automatic--downloader-2496ED)
@@ -51,10 +51,17 @@ It's a single Python file using only the Python standard library, plus 7-Zip. It
 - **Extras (optional).** Soundtracks, manuals and wallpapers go in a separate `Extras` 7z.
 - **Only what changed.** Each archive remembers a fingerprint of GOG's file list (names, versions, sizes). When a game is patched, only the affected platform is downloaded and packed again.
 - **Fix the year.** GOG sometimes lists a re-release year. Type the right one in the Library table and the existing 7z files are renamed immediately.
-- **Keep or replace old versions.** Replaced by default, or moved to `_Previous/` with the date they were replaced.
+- **Keep or replace old versions.** Replaced by default, or the last old copy of each 7z is kept in `_Previous/` (only one per game, so they can't pile up).
 - **Daily schedule.** Pick the hour. You can also sync everything, or a single game, with one click.
 - **Resumable downloads.** Interrupted downloads retry and pick up where they left off.
 - **Low disk overhead.** Only one game and platform is staged at a time, so you need free space for the biggest game, not your whole library.
+- **Safety checks that keep your space clean:**
+  - **Folders must be real NAS folders.** If a volume line in the YAML is wrong, so a folder would end up hidden inside the app, a red **Syncing is paused** box explains what to fix and nothing is downloaded. It also checks the app can write to each folder.
+  - **Room check before every download.** A game that won't fit is skipped (and retried next sync) instead of filling the disk.
+  - **Free-space reserve.** It always leaves the amount you choose free on the games folder (20 GB by default).
+  - **Disk full mid-download?** The sync stops and every partial file is deleted.
+  - **No leftovers.** Half-downloaded files and half-made 7z files are removed after a failure, a stop, a crash or a restart. A 7z only appears under its real name once it's complete.
+  - **Every 7z is checked** after packing. A damaged one is deleted and retried next sync (can be turned off for speed).
 - **Its own sign-in.** The first visit asks you to create a username and password; after that the page needs a sign-in, which lasts 30 days per device. Change the username or password any time from **Account**.
 - **Works on phones.** The page fits any screen.
 
@@ -130,7 +137,7 @@ Set these in the `environment:` section of `truenas-app.yaml` or `docker-compose
 | `GOGA_COOKIE_SECURE` | 0 | Set to `1` when the page is served over HTTPS |
 | `GOGA_PORT` | 8765 | Port inside the container |
 
-Everything else (platforms, DLC, extras, language, keeping old versions, schedule) is set on the web page.
+Everything else (platforms, DLC, extras, language, keeping old versions, schedule, the free-space reserve and the 7z check) is set on the web page.
 
 ## How it works
 
@@ -159,6 +166,10 @@ Snapshot the **`config`** dataset: it holds your settings, the web account, the 
 
 | Problem | Fix |
 |---|---|
+| Red **Syncing is paused** box | Do what it says. Usually a volume line in the YAML is missing its second half (it must end in `:/archive`, `:/config` or `:/staging`), or the `apps` user can't write to a folder. **Edit** the app, fix it, **Save**. |
+| A game says **Not enough space … Skipped** | Free up space, or lower **Always leave … GB free** in **Settings**. It's retried on the next sync. |
+| Log says **STOPPED: disk full** | A disk filled up mid-download. Partial files were removed. Free up space and sync again. |
+| A game says **failed its check** | The new 7z was damaged, so it was deleted. It's retried next sync; if it keeps happening, check the pool's health in **Storage**. |
 | Forgot the page's username or password | **Edit** the app, add `GOGA_RESET_LOGIN: "<today's date>"` under `environment:`, **Save**, then open the page and create a new account. Nothing else is lost. |
 | **Too many wrong tries** | Wait 15 minutes, or restart the app. |
 | Won't start: **Permission denied** in the log | The datasets need the **Apps** preset, or the `apps` user with Modify access. |
@@ -183,6 +194,7 @@ docs/                logo and README screenshots
 
 | Version | Notes |
 |---|---|
+| **2026-12-05 mk2** | **Safety checks.** Syncing pauses with a clear red message if the games, config or staging folder isn't really connected to your NAS (for example a volume line missing `:/archive`) or can't be written to, so files never end up hidden inside the app. Room check before every download, a free-space reserve you choose (20 GB by default), a clean stop when a disk fills up, no partial files left behind after failures or restarts, a check of every new 7z, and only one old copy per game in `_Previous`. The status card shows free space out of total. |
 | **2026-12-05 mk1** | **Proper sign-in for the web page.** The first visit asks you to create a username and password; after that you sign in (lasts 30 days per device), with **Sign out** and **Change username or password** under **Account**. Passwords are scrypt-hashed, wrong guesses are limited, and `GOGA_RESET_LOGIN` resets a forgotten password. `GOGA_PASSWORD` is no longer used; you can remove it from your YAML. |
 | **2026-12-05** | First release. GOG sign-in from the web page; daily or one-click syncs; Windows, Linux and macOS each in their own `Title (Year) Platform.7z`; DLC inside each game's 7z; optional Extras 7z; update detection by fingerprint; per-game year correction with instant renaming; keep or replace old versions; resumable downloads; password-protected page; ready-made image with one-click TrueNAS updates. |
 
