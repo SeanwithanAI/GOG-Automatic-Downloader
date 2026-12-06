@@ -1,0 +1,64 @@
+# Builds the GOG Automatic Downloader image and publishes it to GitHub's container registry
+# every time the app changes on main:
+#   ghcr.io/seanwithanai/gog-automatic-downloader:latest       (always the newest)
+#   ghcr.io/seanwithanai/gog-automatic-downloader:<version>    (e.g. 2026-12-05-mk1, to pin or roll back)
+# TrueNAS and Docker see the new "latest" and offer the update.
+name: Publish image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - gog_archiver.py
+      - Dockerfile
+      - .github/workflows/docker-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from gog_archiver.py
+        id: v
+        run: |
+          v=$(sed -nE 's/^VERSION = "([^"]+)".*/\1/p' gog_archiver.py | tr ' ' '-')
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/seanwithanai/gog-automatic-downloader:latest
+            ghcr.io/seanwithanai/gog-automatic-downloader:${{ steps.v.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+
+      - name: Check the image can be downloaded without signing in
+        run: |
+          t=$(curl -fsS "https://ghcr.io/token?scope=repository:seanwithanai/gog-automatic-downloader:pull" | jq -r .token)
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $t" \
+            -H "Accept: application/vnd.oci.image.index.v1+json" \
+            https://ghcr.io/v2/seanwithanai/gog-automatic-downloader/manifests/latest)
+          echo "Anonymous download check: HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::The image is private. On GitHub: your profile > Packages > gog-automatic-downloader > Package settings > Change visibility > Public."
+            exit 1
+          fi

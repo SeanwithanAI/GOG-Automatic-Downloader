@@ -1,1 +1,186 @@
-# GOG-Automatic-Downloader
+<div align="center">
+
+<img src="docs/logo.svg" width="72" height="72" alt="GOG Automatic Downloader logo">
+
+# GOG Automatic Downloader
+
+**Automatic, self-hosted backups of your GOG library as clean 7z files, on TrueNAS or Docker**
+
+![Version](https://img.shields.io/badge/version-2026--12--05-a96cf0)
+![Python](https://img.shields.io/badge/python-3.13%20·%20stdlib%20only-3776AB)
+![TrueNAS SCALE](https://img.shields.io/badge/TrueNAS%20SCALE-24.10%2B-0095D5)
+![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fseanwithanai%2Fgog--automatic--downloader-2496ED)
+![Dependencies](https://img.shields.io/badge/dependencies-none-16a34a)
+
+*by SeanwithanAI*
+
+</div>
+
+![The dashboard: sync status, GOG account, settings, the library with each game's year and archives, and the log](docs/screenshots/dashboard.png)
+
+---
+
+## Overview
+
+GOG Automatic Downloader signs in to your GOG account, downloads the offline installers for every game you own, and packs each one into a 7z file named after the game and its release year:
+
+```
+The Witcher 3 - Wild Hunt (2015).7z          Windows
+The Witcher 3 - Wild Hunt (2015) Linux.7z    Linux
+The Witcher 3 - Wild Hunt (2015) macOS.7z    macOS
+The Witcher 3 - Wild Hunt (2015) Extras.7z   soundtracks, manuals, wallpapers…
+```
+
+It runs every day on its own and only downloads again when GOG adds a game to your library or updates one. Everything is managed from a small web page, so after installing you never need a terminal.
+
+It's a single Python file using only the Python standard library, plus 7-Zip. It ships as a ready-made image, `ghcr.io/seanwithanai/gog-automatic-downloader`, rebuilt automatically with every release, so there's nothing to build and updates are one click.
+
+## Screenshots
+
+| Dashboard | On a phone |
+|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![The dashboard on a phone](docs/screenshots/phone.png) |
+
+<sub>Screenshots use example data.</sub>
+
+## Features
+
+- **Clean names.** `Title (Year).7z` for Windows; other platforms add `Linux` or `macOS` after the year. Characters Windows and SMB shares don't allow (`:` `?` `"` …) are swapped or dropped, and ™ and ® are removed.
+- **Every platform you want.** Windows, Linux and macOS each get their own 7z. Turn each one on or off.
+- **DLC included.** Each DLC goes inside the game's 7z, in a `DLC/<name>` folder.
+- **Extras (optional).** Soundtracks, manuals and wallpapers go in a separate `Extras` 7z.
+- **Only what changed.** Each archive remembers a fingerprint of GOG's file list (names, versions, sizes). When a game is patched, only the affected platform is downloaded and packed again.
+- **Fix the year.** GOG sometimes lists a re-release year. Type the right one in the Library table and the existing 7z files are renamed immediately.
+- **Keep or replace old versions.** Replaced by default, or moved to `_Previous/` with the date they were replaced.
+- **Daily schedule.** Pick the hour. You can also sync everything, or a single game, with one click.
+- **Resumable downloads.** Interrupted downloads retry and pick up where they left off.
+- **Low disk overhead.** Only one game and platform is staged at a time, so you need free space for the biggest game, not your whole library.
+- **Works on phones.** The page fits any screen.
+
+## Installation
+
+Pick **TrueNAS** or **Docker**. Both use the same ready-made image and get updates the same easy way.
+
+### TrueNAS SCALE (24.10+)
+
+Create these datasets with the **Apps** dataset preset:
+
+| Dataset | Holds |
+|---|---|
+| `Storage/Configs/GOG-Automatic-Downloader/config` | Settings, your GOG sign-in and the log. **Snapshot this one.** |
+| `Storage/Configs/GOG-Automatic-Downloader/staging` | Temporary downloads, one game at a time |
+| `Storage/Games/GOG` | The finished 7z files |
+
+If you want to browse `Games/GOG` from other computers, give it the **SMB** preset instead and add the **apps** user with **Modify** permission in its ACL.
+
+1. **Install the app.** Go to **Apps → Discover Apps → ⋮ → Install via YAML**, name it `gog-automatic-downloader`, and paste [`truenas-app.yaml`](truenas-app.yaml). Change `GOGA_PASSWORD`, and the dataset paths if yours differ.
+2. **Open it.** Go to `http://<truenas-ip>:8765`. Any username works with your password.
+3. **Sign in to GOG.** Click **Open GOG sign-in** and sign in. You'll land on a mostly blank GOG page. Copy its full address (it contains `code=`), paste it into the box, and click **Finish sign-in**. Do this right away, because the code expires within minutes.
+4. **Choose your settings** and click **Sync now**.
+
+The first sync downloads your whole library, so it can take hours or days. After that, each daily run only fetches what's new or updated.
+
+**If it won't start:** check **Apps → gog-automatic-downloader → Logs**. "Permission denied" means the `apps` user can't write to a dataset. Fix it with **Datasets → Edit Permissions**.
+
+### Docker (any Linux PC, Raspberry Pi, NAS…)
+
+1. Make a folder (for example `~/gog-downloader`) and save [`docker-compose.yml`](docker-compose.yml) in it.
+2. Change `GOGA_PASSWORD`, then run:
+   ```sh
+   mkdir games && sudo chown 568:568 games
+   docker compose up -d
+   ```
+3. Open `http://<this-computer's-ip>:8765` and follow steps 3–4 above.
+
+This works on regular PCs (amd64) and on Raspberry Pi / ARM (arm64).
+
+### Without Docker
+
+You need Python 3.9 or newer and `7z` on the PATH:
+
+```sh
+GOGA_CONFIG=./config GOGA_STAGING=./staging GOGA_ARCHIVE=/path/to/games python3 gog_archiver.py
+```
+
+## Updating
+
+Every release is published as a new image. Your settings, sign-in and 7z files live outside the image, so updates never touch them.
+
+**TrueNAS:** when a release is out, **Apps → Installed** shows **Update available** on `gog-automatic-downloader`. Click the app, then **Update**. The new version appears next to the name at the top of the page. If the badge doesn't appear, make sure **Apps → Configuration → Settings → Check for docker image updates** is on. TrueNAS only checks every so often, so to update right away go to **Apps → Configuration → Manage Container Images → Pull Image**, enter `ghcr.io/seanwithanai/gog-automatic-downloader` with tag `latest`, then **Stop** and **Start** the app.
+
+**Docker, by hand:** in the folder with `docker-compose.yml`, run:
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+**Docker, automatically:** remove the `#` in front of the `watchtower` section in `docker-compose.yml` and run `docker compose up -d` again.
+
+**Pinning or rolling back:** each release is also tagged with its version, for example `ghcr.io/seanwithanai/gog-automatic-downloader:2026-12-05`. Use that tag instead of `latest` to stay on one version.
+
+## Configuration
+
+Set these in the `environment:` section of `truenas-app.yaml` or `docker-compose.yml`:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GOGA_PASSWORD` | *(none)* | Password for the web page. Leave it empty only on a network you fully trust. |
+| `TZ` | UTC | Time zone; the daily sync runs at the chosen hour in this zone |
+| `GOGA_PORT` | 8765 | Port inside the container |
+
+Everything else (platforms, DLC, extras, language, keeping old versions, schedule) is set on the web page.
+
+## How it works
+
+1. **Library:** reads the list of games you own from GOG.
+2. **Files:** for each game, gets the list of installers for each platform in your language (falling back to the game's first language if yours isn't offered), plus DLC and extras.
+3. **Fingerprint:** if the file list matches the fingerprint saved for that 7z, the game is skipped.
+4. **Download:** files go into `staging`, retrying and resuming if a download breaks.
+5. **Pack:** 7-Zip packs them in **store mode** (`-mx0`). GOG installers are already compressed, so recompressing would take hours and save almost nothing. The 7z is written under a temporary name and renamed only when it's complete, so a half-made archive never looks finished.
+6. **Clean up:** staging is emptied, and the next game starts.
+
+The year comes from the release date on GOG's store page, or from the game's own details if the store has none.
+
+## Security and privacy
+
+- **Your GOG password never passes through the app.** You sign in on GOG's own page, using the same sign-in flow as GOG Galaxy and the other open-source downloaders. The app keeps only a renewable token, in `config/token.json` (readable only by the app).
+- **The token goes only to GOG's API servers.** Download redirects are followed by hand, so the token is never sent to the download CDN.
+- **The web page** is protected by a password, and settings changes from other sites are refused.
+- **No telemetry.** The app talks only to GOG.
+- **Keep it on your LAN.** Don't forward port 8765 to the internet; use a VPN such as Tailscale to reach it from away.
+
+## Backups
+
+Snapshot the **`config`** dataset: it holds your settings, the GOG sign-in and the fingerprints that let the app skip unchanged games. If you lose it, sign in again; the next sync re-downloads every game once to rebuild the fingerprints. **`staging`** never needs a backup.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Won't start: **Permission denied** in the log | The datasets need the **Apps** preset, or the `apps` user with Modify access. |
+| **Sign-in problem** in the log | Click **Sign out**, then sign in again. Paste the GOG address right away, because the code expires within minutes. |
+| A game shows a red error | Click **Sync** on that game's row to retry just that game. |
+| The year is wrong | Type the right year in the Library table and click **Set**. |
+| No **Update available** badge after a release | Turn on **Apps → Configuration → Settings → Check for docker image updates**, or pull the image by hand (see [Updating](#updating)). |
+| Install or update says it **can't pull** the image | TrueNAS can't reach the internet (check network and DNS), or the image was made private: **GitHub → Packages → gog-automatic-downloader → Package settings → Change visibility → Public**. |
+
+## Project structure
+
+```
+gog_archiver.py      the whole app: web page, GOG sign-in, downloads, 7z packing, scheduler
+truenas-app.yaml     TrueNAS "Install via YAML" definition
+docker-compose.yml   Docker setup (with optional automatic updates)
+Dockerfile           how the image is built
+.github/workflows/   builds and publishes the image on every release
+docs/                logo and README screenshots
+```
+
+## Changelog
+
+| Version | Notes |
+|---|---|
+| **2026-12-05** | First release. GOG sign-in from the web page; daily or one-click syncs; Windows, Linux and macOS each in their own `Title (Year) Platform.7z`; DLC inside each game's 7z; optional Extras 7z; update detection by fingerprint; per-game year correction with instant renaming; keep or replace old versions; resumable downloads; password-protected page; ready-made image with one-click TrueNAS updates. |
+
+---
+
+<div align="center"><sub>GOG Automatic Downloader · by SeanwithanAI</sub></div>

@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""GOG Automatic Downloader - downloads your GOG library and packs each game into a clean 7z.
+
+Naming:  <Title> (<Year>).7z            Windows build
+         <Title> (<Year>) Linux.7z      Linux build
+         <Title> (<Year>) macOS.7z      macOS build
+         <Title> (<Year>) Extras.7z     soundtracks, manuals, etc. (optional)
+
+Standard library only. Needs the 7z command (7zip package) on the PATH.
+"""
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "2026-12-05"
+
+CONFIG_DIR = os.environ.get("GOGA_CONFIG", "/config")
+STAGING_DIR = os.environ.get("GOGA_STAGING", "/staging")
+ARCHIVE_DIR = os.environ.get("GOGA_ARCHIVE", "/archive")
+PORT = int(os.environ.get("GOGA_PORT", "8765"))
+PASSWORD = os.environ.get("GOGA_PASSWORD", "")
+
+# Overridable only for testing against a mock server.
+EMBED = os.environ.get("GOGA_EMBED_URL", "https://embed.gog.com")
+API = os.environ.get("GOGA_API_URL", "https://api.gog.com")
+AUTH = os.environ.get("GOGA_AUTH_URL", "https://auth.gog.com")
+
+# Public GOG Galaxy client credentials, used by every open-source GOG downloader.
+CLIENT_ID = "46899977096215655"
+CLIENT_SECRET = "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9"
+REDIRECT_URI = "https://embed.gog.com/on_login_success?origin=client"
+LOGIN_URL = AUTH + "/auth?" + urllib.parse.urlencode({
+    "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI,
+    "response_type": "code", "layout": "client2"})
+
+UA = "GOG-Automatic-Downloader/" + VERSION
+PLATFORMS = [("windows", "Windows", ""), ("linux", "Linux", " Linux"), ("mac", "macOS", " macOS")]
+SUFFIX = {k: s for k, _, s in PLATFORMS}
+SUFFIX["extras"] = " Extras"
+LABEL = {k: l for k, l, _ in PLATFORMS}
+LABEL["extras"] = "Extras"
+
+DEFAULT_SETTINGS = {
+    "platforms": {"windows": True, "linux": True, "mac": False},
+    "language": "English",
+    "include_dlc": True,
+    "include_extras": False,
+    "keep_previous": False,
+    "schedule_enabled": True,
+    "schedule_hour": 3,
+}
+
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "token.json")
+LOG_FILE = os.path.join(CONFIG_DIR, "gog-archiver.log")
+
+file_lock = threading.RLock()
+sync_lock = threading.Lock()
+stop_flag = threading.Event()
+log_lines = deque(maxlen=400)
+status = {"state": "idle", "game": "", "file": "", "done": 0, "total": 0,
+          "progress": 0, "games_done": 0, "games_total": 0}
+
+
+# ----------------------------------------------------------------- helpers
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
+
+
+def log(msg):
+    line = "[" + now_str() + "] " + msg
+    log_lines.append(line)
+    print(line, flush=True)
+    try:
+        with file_lock:
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 5 * 1024 * 1024:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_json(path, default):
+    with file_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return json.loads(json.dumps(default))
+
+
+def save_json(path, data):
+    with file_lock:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def get_settings():
+    s = load_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+    for k, v in DEFAULT_SETTINGS.items():
+        s.setdefault(k, v)
+    for k, v in DEFAULT_SETTINGS["platforms"].items():
+        s["platforms"].setdefault(k, v)
+    return s
+
+
+def get_state():
+    s = load_json(STATE_FILE, {"games": {}, "last_sync": "", "last_scheduled": ""})
+    s.setdefault("games", {})
+    return s
+
+
+def update_game(gid, **fields):
+    with file_lock:
+        st = get_state()
+        g = st["games"].setdefault(str(gid), {"archives": {}})
+        g.update(fields)
+        save_json(STATE_FILE, st)
+        return g
+
+
+def clean_title(title):
+    t = re.sub("[™®©]", "", title or "Unknown")
+    t = re.sub(r"\s*:\s*", " - ", t)
+    t = re.sub(r'[<>"/\\|?*\x00-\x1f]', "", t)
+    t = re.sub(r"\s+", " ", t).strip().rstrip(".")
+    return t or "Unknown"
+
+
+def archive_name(title, year, key):
+    base = clean_title(title)
+    if year:
+        base += " (" + str(year) + ")"
+    return base + SUFFIX[key] + ".7z"
+
+
+def find_7z():
+    for name in ("7z", "7zz", "7za"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" if unit in ("B", "KB") else "%.1f %s") % (n, unit)
+        n /= 1024
+
+
+# ----------------------------------------------------------------- GOG API
+class AuthError(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+opener_noredir = urllib.request.build_opener(NoRedirect)
+
+
+def http_json(url, token=None, retries=5):
+    delay = 5
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise AuthError("GOG rejected the login token (401)")
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                wait = 60 if e.code == 429 else delay
+                log("GOG returned %d, retrying in %ds" % (e.code, wait))
+                time.sleep(wait)
+                delay *= 2
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt < retries - 1:
+                log("Network error (%s), retrying in %ds" % (e, delay))
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise
+
+
+def token_request(params):
+    params = dict(params, client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+    try:
+        data = http_json(AUTH + "/token?" + urllib.parse.urlencode(params), retries=3)
+    except urllib.error.HTTPError as e:
+        raise AuthError("GOG refused the sign-in (%d). The code may have expired; sign in again." % e.code) from None
+    if "access_token" not in data:
+        raise AuthError("GOG did not return a token: " + str(data)[:200])
+    data["expires_at"] = time.time() + int(data.get("expires_in", 3600))
+    save_json(TOKEN_FILE, data)
+    return data
+
+
+def login_with(pasted):
+    pasted = pasted.strip()
+    code = pasted
+    if "code=" in pasted:
+        q = urllib.parse.urlparse(pasted).query
+        code = urllib.parse.parse_qs(q).get("code", [""])[0]
+    if not code:
+        raise AuthError("No login code found in what you pasted")
+    token_request({"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT_URI})
+    log("Signed in to GOG")
+
+
+def get_token():
+    with file_lock:
+        t = load_json(TOKEN_FILE, {})
+        if not t.get("refresh_token"):
+            raise AuthError("Not signed in to GOG yet")
+        if t.get("expires_at", 0) - 300 < time.time():
+            t = token_request({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]})
+        return t["access_token"]
+
+
+def signed_in():
+    return bool(load_json(TOKEN_FILE, {}).get("refresh_token"))
+
+
+def fetch_library():
+    page, products = 1, []
+    while True:
+        d = http_json(EMBED + "/account/getFilteredProducts?mediaType=1&sortBy=title&page=%d" % page, get_token())
+        products.extend(d.get("products", []))
+        if page >= int(d.get("totalPages", 1) or 1):
+            break
+        page += 1
+    return products
+
+
+def resolve_year(gid, details):
+    """Store release year from api.gog.com, falling back to gameDetails' releaseTimestamp."""
+    try:
+        d = http_json(API + "/products/%s" % gid, get_token(), retries=3)
+        rd = (d or {}).get("release_date") or ""
+        m = re.match(r"(\d{4})", rd)
+        if m:
+            return m.group(1)
+    except AuthError:
+        raise
+    except Exception as e:
+        log("  Could not read store release date (%s), using fallback" % e)
+    ts = details.get("releaseTimestamp")
+    if ts:
+        return str(datetime.fromtimestamp(int(ts), timezone.utc).year)
+    return ""
+
+
+# ----------------------------------------------------------------- file lists
+def pick_language(downloads, wanted):
+    langs = [e[0] for e in downloads if isinstance(e, list) and len(e) == 2]
+    for l in langs:
+        if l.lower() == wanted.lower():
+            return l
+    return langs[0] if langs else None
+
+
+def installers(item, os_key, wanted_lang, subdir):
+    out = []
+    downloads = item.get("downloads") or []
+    lang = pick_language(downloads, wanted_lang)
+    for entry in downloads:
+        if entry[0] != lang:
+            continue
+        for f in (entry[1] or {}).get(os_key) or []:
+            out.append({"url": f["manualUrl"], "name": f.get("name", ""), "version": f.get("version") or "",
+                        "size": f.get("size", ""), "subdir": subdir})
+    return out
+
+
+def extras(item, subdir):
+    return [{"url": x["manualUrl"], "name": x.get("name", ""), "version": "", "size": x.get("size", ""),
+             "subdir": subdir} for x in item.get("extras") or []]
+
+
+def plan_for(details, key, settings):
+    lang = settings["language"]
+    files = []
+    if key == "extras":
+        files += extras(details, "")
+        if settings["include_dlc"]:
+            for dlc in details.get("dlcs") or []:
+                files += extras(dlc, "DLC/" + clean_title(dlc.get("title", "DLC")))
+        return files
+    files += installers(details, key, lang, "")
+    if files and settings["include_dlc"]:
+        for dlc in details.get("dlcs") or []:
+            files += installers(dlc, key, lang, "DLC/" + clean_title(dlc.get("title", "DLC")))
+    return files
+
+
+def signature(files):
+    rows = sorted((f["url"], f["version"], str(f["size"])) for f in files)
+    return hashlib.sha1(json.dumps(rows).encode()).hexdigest()
+
+
+# ----------------------------------------------------------------- download / archive
+def gog_host(url):
+    host = urllib.parse.urlparse(url).hostname or ""
+    own = {urllib.parse.urlparse(EMBED).hostname, urllib.parse.urlparse(API).hostname}
+    return host in own
+
+
+def resolve_download(manual_url):
+    """Follow GOG's redirects by hand so the login token is only sent to GOG's API hosts."""
+    url = manual_url if manual_url.startswith("http") else EMBED + manual_url
+    for _ in range(8):
+        req = urllib.request.Request(url, headers={"User-Agent": UA}, method="HEAD")
+        if gog_host(url):
+            req.add_header("Authorization", "Bearer " + get_token())
+        try:
+            r = opener_noredir.open(req, timeout=60)
+            r.close()
+            return url
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                url = urllib.parse.urljoin(url, e.headers["Location"])
+                if not gog_host(url):
+                    return url
+                continue
+            if e.code in (403, 405):  # some CDNs refuse HEAD; the URL is still good
+                return url
+            raise
+    raise RuntimeError("Too many redirects for " + manual_url)
+
+
+def download(f, dest_dir):
+    last_err = None
+    for attempt in range(4):
+        if stop_flag.is_set():
+            raise InterruptedError("stopped")
+        try:
+            url = resolve_download(f["url"])
+            fname = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(url).path)) or f["name"]
+            fname = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", fname)
+            os.makedirs(dest_dir, exist_ok=True)
+            path = os.path.join(dest_dir, fname)
+            part = path + ".part"
+            have = os.path.getsize(part) if os.path.exists(part) else 0
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            if gog_host(url):
+                req.add_header("Authorization", "Bearer " + get_token())
+            if have:
+                req.add_header("Range", "bytes=%d-" % have)
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if have and r.status != 206:
+                    have = 0
+                total = int(r.headers.get("Content-Length") or 0) + have
+                status.update(file=fname, done=have, total=total)
+                with open(part, "ab" if have else "wb") as out:
+                    while True:
+                        if stop_flag.is_set():
+                            raise InterruptedError("stopped")
+                        chunk = r.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        status["done"] += len(chunk)
+            got = os.path.getsize(part)
+            if total and got != total:
+                raise IOError("incomplete download (%d of %d bytes)" % (got, total))
+            os.replace(part, path)
+            return path
+        except InterruptedError:
+            raise
+        except AuthError:
+            raise
+        except Exception as e:
+            last_err = e
+            log("  Download problem (%s), attempt %d of 4" % (e, attempt + 1))
+            time.sleep(10 * (attempt + 1))
+    raise RuntimeError("failed to download %s: %s" % (f["name"], last_err))
+
+
+def make_archive(src_dir, final_path, keep_previous):
+    sevenz = find_7z()
+    if not sevenz:
+        raise RuntimeError("7z is not installed in the container")
+    tmp = final_path + ".partial"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    # -mx0 = store only: GOG installers are already compressed, so recompressing wastes hours for ~0% gain.
+    subprocess.run([sevenz, "a", "-t7z", "-mx0", "-y", "-bd", tmp, "."], cwd=src_dir, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if os.path.exists(final_path) and keep_previous:
+        prev_dir = os.path.join(ARCHIVE_DIR, "_Previous")
+        os.makedirs(prev_dir, exist_ok=True)
+        stem = os.path.basename(final_path)[:-3]
+        shutil.move(final_path, os.path.join(prev_dir, stem + " [replaced " + datetime.now().strftime("%Y-%m-%d") + "].7z"))
+    os.replace(tmp, final_path)
+
+
+# ----------------------------------------------------------------- sync
+def process_game(product, settings):
+    gid = str(product["id"])
+    title = product.get("title") or "Unknown"
+    status.update(game=title, file="", done=0, total=0)
+    details = http_json(EMBED + "/account/gameDetails/%s.json" % gid, get_token())
+    title = details.get("title") or title
+    st = get_state()
+    g = st["games"].get(gid, {"archives": {}})
+    year = g.get("year_override") or g.get("year")
+    if not g.get("year"):
+        g["year"] = resolve_year(gid, details)
+        year = g.get("year_override") or g["year"]
+    g = update_game(gid, title=title, slug=product.get("slug", ""), year=g["year"], error="")
+    archives = dict(g.get("archives") or {})
+
+    keys = [k for k, _, _ in PLATFORMS if settings["platforms"].get(k)]
+    if settings["include_extras"]:
+        keys.append("extras")
+
+    for key in keys:
+        files = plan_for(details, key, settings)
+        if not files:
+            continue
+        sig = signature(files)
+        name = archive_name(title, year, key)
+        final = os.path.join(ARCHIVE_DIR, name)
+        prev = archives.get(key) or {}
+        old_path = os.path.join(ARCHIVE_DIR, prev.get("file", "")) if prev.get("file") else ""
+
+        if prev.get("sig") == sig and old_path and os.path.exists(old_path):
+            if prev["file"] != name:  # title or year changed: just rename
+                os.replace(old_path, final)
+                log("  Renamed %s -> %s" % (prev["file"], name))
+                archives[key] = dict(prev, file=name)
+                update_game(gid, archives=archives)
+            continue
+
+        log("  %s: %s %s" % (LABEL[key], "updating" if prev else "downloading", "(%d file%s)" % (len(files), "" if len(files) == 1 else "s")))
+        work = os.path.join(STAGING_DIR, gid, key)
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            for f in files:
+                download(f, os.path.join(work, f["subdir"]) if f["subdir"] else work)
+            status.update(file="Packing " + name)
+            make_archive(work, final, settings["keep_previous"])
+            if old_path and os.path.exists(old_path) and os.path.abspath(old_path) != os.path.abspath(final):
+                if settings["keep_previous"]:
+                    prev_dir = os.path.join(ARCHIVE_DIR, "_Previous")
+                    os.makedirs(prev_dir, exist_ok=True)
+                    shutil.move(old_path, os.path.join(prev_dir, os.path.basename(old_path)))
+                else:
+                    os.remove(old_path)
+            archives[key] = {"file": name, "sig": sig, "updated": datetime.now().strftime("%Y-%m-%d"),
+                             "size": os.path.getsize(final)}
+            update_game(gid, archives=archives)
+            log("  Saved " + name)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    shutil.rmtree(os.path.join(STAGING_DIR, gid), ignore_errors=True)
+
+
+def run_sync(only=None):
+    if not sync_lock.acquire(blocking=False):
+        log("A sync is already running")
+        return
+    stop_flag.clear()
+    try:
+        settings = get_settings()
+        status.update(state="running", game="Reading your GOG library", file="", done=0, total=0)
+        log("Sync started" + (" (one game)" if only else ""))
+        library = fetch_library()
+        if only:
+            library = [p for p in library if str(p["id"]) == str(only)]
+        with file_lock:
+            st = get_state()
+            for p in library:
+                g = st["games"].setdefault(str(p["id"]), {"archives": {}})
+                g.setdefault("title", p.get("title"))
+            save_json(STATE_FILE, st)
+        status.update(games_total=len(library), games_done=0)
+        log("Library has %d game(s)" % len(library))
+        failures = 0
+        for p in library:
+            if stop_flag.is_set():
+                log("Stopped by user")
+                break
+            log(p.get("title", str(p["id"])))
+            try:
+                process_game(p, settings)
+            except InterruptedError:
+                log("Stopped by user")
+                break
+            except AuthError:
+                raise
+            except Exception as e:
+                failures += 1
+                update_game(p["id"], error=str(e)[:300])
+                log("  ERROR: %s" % e)
+                traceback.print_exc()
+            status["games_done"] += 1
+        with file_lock:
+            st = get_state()
+            st["last_sync"] = now_str()
+            save_json(STATE_FILE, st)
+        log("Sync finished" + (" with %d error(s)" % failures if failures else ""))
+    except AuthError as e:
+        log("Sign-in problem: %s. Sign in again from the web page." % e)
+    except Exception as e:
+        log("Sync failed: %s" % e)
+        traceback.print_exc()
+    finally:
+        status.update(state="idle", game="", file="", done=0, total=0)
+        sync_lock.release()
+
+
+def start_sync(only=None):
+    threading.Thread(target=run_sync, args=(only,), daemon=True).start()
+
+
+def scheduler():
+    while True:
+        try:
+            s = get_settings()
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            if s["schedule_enabled"] and now.hour == int(s["schedule_hour"]) and signed_in():
+                with file_lock:
+                    st = get_state()
+                    due = st.get("last_scheduled") != today
+                    if due:
+                        st["last_scheduled"] = today
+                        save_json(STATE_FILE, st)
+                if due:
+                    log("Scheduled sync")
+                    start_sync()
+        except Exception as e:
+            log("Scheduler error: %s" % e)
+        time.sleep(30)
+
+
+def set_year_override(gid, year):
+    year = year.strip()
+    if year and not re.fullmatch(r"\d{4}", year):
+        raise ValueError("Year must be 4 digits")
+    with file_lock:
+        st = get_state()
+        g = st["games"].get(str(gid))
+        if not g:
+            return
+        g["year_override"] = year
+        eff = year or g.get("year", "")
+        for key, a in (g.get("archives") or {}).items():
+            new = archive_name(g.get("title", ""), eff, key)
+            old = os.path.join(ARCHIVE_DIR, a["file"])
+            if a["file"] != new and os.path.exists(old):
+                os.replace(old, os.path.join(ARCHIVE_DIR, new))
+                log("Renamed %s -> %s" % (a["file"], new))
+                a["file"] = new
+        save_json(STATE_FILE, st)
+
+
+# ----------------------------------------------------------------- web UI
+LOGO = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+        "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"
+        "<stop offset='0' stop-color='#a96cf0'/><stop offset='1' stop-color='#5b3fd1'/></linearGradient></defs>"
+        "<rect x='4' y='4' width='56' height='56' rx='14' fill='url(#g)'/>"
+        "<rect x='14' y='30' width='36' height='20' rx='4' fill='none' stroke='#fff' stroke-width='4'/>"
+        "<path d='M32 12v20M23 24l9 9 9-9' fill='none' stroke='#fff' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/>"
+        "<path d='M26 40h12' stroke='#fff' stroke-width='4' stroke-linecap='round'/></svg>")
+
+CSS = """
+:root{--bg:#14161a;--card:#1d2026;--line:#2c3038;--text:#e7e9ee;--dim:#9aa1ad;--acc:#a96cf0;--ok:#4cc38a;--bad:#ef6461}
+*{box-sizing:border-box}[hidden]{display:none!important}input[type=checkbox]{accent-color:var(--acc);width:16px;height:16px}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;flex-wrap:wrap}header svg{width:34px;height:34px}
+h1{font-size:20px;margin:0}header small{color:var(--dim)}
+main{max-width:1000px;margin:0 auto;padding:16px;display:grid;gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+h2{font-size:16px;margin:0 0 10px}
+button,.btn{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+button.small{padding:4px 10px;font-size:13px}
+input[type=text],input[type=number],input[type=password],select{background:#111318;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;width:100%}
+label{display:flex;gap:8px;align-items:center;margin:6px 0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.bar{height:8px;background:#111318;border-radius:6px;overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--acc);width:0}
+.dim{color:var(--dim)}.ok{color:var(--ok)}.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--dim);font-weight:500;font-size:13px}
+.chip{display:inline-block;background:#111318;border:1px solid var(--line);border-radius:999px;padding:1px 8px;margin:2px;font-size:12px}
+pre{background:#0e1014;border-radius:8px;padding:10px;max-height:320px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:0}
+.year{width:76px!important;padding:4px 6px!important}
+form.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
+ol{padding-left:20px}
+@media(max-width:640px){td.hide,th.hide{display:none}}
+"""
+
+JS = """
+async function poll(){try{const r=await fetch('api/status');const s=await r.json();
+document.getElementById('st').textContent=s.state==='running'?'Working':'Idle';
+document.getElementById('game').textContent=s.game||'';
+document.getElementById('file').textContent=s.file?(s.file+(s.total?'  '+s.done_h+' of '+s.total_h:'')):'';
+document.getElementById('games').textContent=s.games_total?(s.games_done+' of '+s.games_total+' games'):'';
+document.getElementById('pb').style.width=(s.total?Math.round(100*s.done/s.total):0)+'%';
+document.getElementById('log').textContent=s.log.join('\\n');
+document.getElementById('runbtn').hidden=s.state==='running';document.getElementById('stopbtn').hidden=s.state!=='running';
+}catch(e){}}
+setInterval(poll,2000);poll();
+"""
+
+
+def page(body):
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>GOG Automatic Downloader</title><link rel=icon href='favicon.svg'><style>" + CSS + "</style></head><body>"
+            "<header>" + LOGO + "<h1>GOG Automatic Downloader</h1><small>" + VERSION.replace("-mk", " mk") + "</small></header><main>"
+            + body + "</main><script>" + JS + "</script></body></html>")
+
+
+def esc(s):
+    return html.escape(str(s if s is not None else ""))
+
+
+def render_home(msg=""):
+    s = get_settings()
+    st = get_state()
+    sevenz = find_7z()
+    parts = []
+    if msg:
+        parts.append("<div class=card>" + msg + "</div>")
+
+    # status
+    try:
+        du = shutil.disk_usage(ARCHIVE_DIR)
+        space = "Archive free space: " + human(du.free)
+    except OSError:
+        space = "<span class=bad>Archive folder not found</span>"
+    parts.append(
+        "<section class=card><h2>Status: <span id=st>Idle</span></h2>"
+        "<div id=game></div><div id=file class=dim></div><div class=bar><i id=pb></i></div>"
+        "<div id=games class=dim></div>"
+        "<p class=dim>Last finished sync: " + esc(st.get("last_sync") or "never") + " &middot; " + space
+        + (" &middot; <span class=bad>7z missing</span>" if not sevenz else "") + "</p>"
+        "<form method=post action=sync class=inline><button id=runbtn>Sync now</button></form> "
+        "<form method=post action=stop class=inline><button id=stopbtn class=ghost hidden>Stop</button></form>"
+        "</section>")
+
+    # account
+    if signed_in():
+        acct = ("<p class=ok>Signed in to GOG.</p><form method=post action=logout>"
+                "<button class='ghost small'>Sign out</button></form>")
+    else:
+        acct = ("<ol><li><a class=btn href='" + esc(LOGIN_URL) + "' target=_blank rel=noopener>Open GOG sign-in</a></li>"
+                "<li>Sign in. You will land on a mostly blank GOG page.</li>"
+                "<li>Copy that page's full address from the address bar and paste it here:</li></ol>"
+                "<form method=post action=login><input type=text name=url placeholder='https://embed.gog.com/on_login_success?origin=client&amp;code=...' required>"
+                "<p><button>Finish sign-in</button></p></form>")
+    parts.append("<section class=card><h2>GOG account</h2>" + acct + "</section>")
+
+    # settings
+    plat = "".join("<label><input type=checkbox name=p_" + k + (" checked" if s["platforms"].get(k) else "") + "> " + l
+                   + (" (no suffix)" if not suf else " (adds \"" + suf.strip() + "\")") + "</label>"
+                   for k, l, suf in PLATFORMS)
+
+    def cb(name, text):
+        return "<label><input type=checkbox name=" + name + (" checked" if s[name] else "") + "> " + text + "</label>"
+    hours = "".join("<option value=%d%s>%s</option>" % (h, " selected" if int(s["schedule_hour"]) == h else "",
+                    datetime(2000, 1, 1, h).strftime("%I:00 %p").lstrip("0")) for h in range(24))
+    parts.append(
+        "<section class=card><h2>Settings</h2><form method=post action=settings><div class=grid2>"
+        "<div><b>Platforms</b>" + plat + "</div>"
+        "<div><b>Content</b>" + cb("include_dlc", "Include DLC (inside each game's 7z)")
+        + cb("include_extras", "Extras as a separate \"Extras\" 7z") + cb("keep_previous", "Keep the old 7z when a game updates (moved to _Previous)")
+        + "<label>Language <input type=text name=language value='" + esc(s["language"]) + "'></label></div>"
+        "<div><b>Schedule</b>" + cb("schedule_enabled", "Sync automatically every day")
+        + "<label>At <select name=schedule_hour>" + hours + "</select></label></div>"
+        "</div><p><button>Save settings</button></p></form></section>")
+
+    # library
+    games = sorted(st["games"].items(), key=lambda kv: (kv[1].get("title") or "").lower())
+    rows = []
+    for gid, g in games:
+        chips = "".join("<span class=chip title='" + esc(a.get("file")) + "'>" + esc(LABEL.get(k, k)) + " &middot; "
+                        + esc(human(a.get("size"))) + "</span>" for k, a in (g.get("archives") or {}).items())
+        err = "<div class=bad>" + esc(g["error"]) + "</div>" if g.get("error") else ""
+        yr = g.get("year_override") or g.get("year") or ""
+        rows.append(
+            "<tr><td>" + esc(g.get("title")) + err + "</td>"
+            "<td><form method=post action=year class=inline><input type=hidden name=id value='" + esc(gid) + "'>"
+            "<input class=year type=text name=year value='" + esc(yr) + "' placeholder=year>"
+            "<button class='ghost small'>Set</button></form></td>"
+            "<td class=hide>" + (chips or "<span class=dim>not archived yet</span>") + "</td>"
+            "<td><form method=post action=sync class=inline><input type=hidden name=id value='" + esc(gid) + "'>"
+            "<button class='ghost small'>Sync</button></form></td></tr>")
+    parts.append(
+        "<section class=card><h2>Library (" + str(len(games)) + ")</h2>"
+        "<p class=dim>The year comes from GOG's store page. GOG sometimes lists a re-release year, "
+        "so you can correct it here; existing 7z files are renamed right away.</p>"
+        + ("<table><tr><th>Game</th><th>Year</th><th class=hide>Archives</th><th></th></tr>" + "".join(rows) + "</table>"
+           if rows else "<p class=dim>Run a sync to load your library.</p>") + "</section>")
+
+    parts.append("<section class=card><h2>Log</h2><pre id=log></pre></section>")
+    return page("".join(parts))
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "GOGAutomaticDownloader"
+
+    def log_message(self, *a):
+        pass
+
+    def authorized(self):
+        if not PASSWORD:
+            return True
+        import base64
+        hdr = self.headers.get("Authorization", "")
+        if hdr.startswith("Basic "):
+            try:
+                user_pw = base64.b64decode(hdr[6:]).decode()
+                if user_pw.split(":", 1)[1] == PASSWORD:
+                    return True
+            except Exception:
+                pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="GOG Automatic Downloader"')
+        self.end_headers()
+        return False
+
+    def send(self, code, body, ctype="text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redirect(self):
+        self.send_response(303)
+        self.send_header("Location", "./")
+        self.end_headers()
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/healthz":
+            return self.send(200, "ok", "text/plain")
+        if path == "/favicon.svg":
+            return self.send(200, LOGO, "image/svg+xml")
+        if not self.authorized():
+            return
+        if path == "/api/status":
+            body = dict(status, log=list(log_lines)[-150:], done_h=human(status["done"]), total_h=human(status["total"]))
+            return self.send(200, json.dumps(body), "application/json")
+        if path == "/":
+            return self.send(200, render_home())
+        self.send(404, "Not found", "text/plain")
+
+    def do_POST(self):
+        if not self.authorized():
+            return
+        origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+            return self.send(403, "Cross-site request refused", "text/plain")
+        length = int(self.headers.get("Content-Length") or 0)
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True).items()}
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            if path == "/sync":
+                start_sync(form.get("id"))
+            elif path == "/stop":
+                stop_flag.set()
+                log("Stopping after the current chunk...")
+            elif path == "/login":
+                login_with(form.get("url", ""))
+            elif path == "/logout":
+                with file_lock:
+                    if os.path.exists(TOKEN_FILE):
+                        os.remove(TOKEN_FILE)
+                log("Signed out")
+            elif path == "/settings":
+                s = get_settings()
+                s["platforms"] = {k: ("p_" + k) in form for k, _, _ in PLATFORMS}
+                for k in ("include_dlc", "include_extras", "keep_previous", "schedule_enabled"):
+                    s[k] = k in form
+                s["language"] = form.get("language", "English").strip() or "English"
+                s["schedule_hour"] = max(0, min(23, int(form.get("schedule_hour", 3))))
+                save_json(SETTINGS_FILE, s)
+                log("Settings saved")
+            elif path == "/year":
+                set_year_override(form.get("id"), form.get("year", ""))
+            else:
+                return self.send(404, "Not found", "text/plain")
+        except Exception as e:
+            log("Error: %s" % e)
+            return self.send(200, render_home("<span class=bad>" + esc(e) + "</span>"))
+        self.redirect()
+
+
+def main():
+    for d in (CONFIG_DIR, STAGING_DIR):
+        os.makedirs(d, exist_ok=True)
+    # Leftovers from an interrupted run are useless: downloads restart cleanly.
+    for name in os.listdir(STAGING_DIR):
+        shutil.rmtree(os.path.join(STAGING_DIR, name), ignore_errors=True)
+    if os.path.isdir(ARCHIVE_DIR):
+        for name in os.listdir(ARCHIVE_DIR):
+            if name.endswith(".7z.partial"):
+                os.remove(os.path.join(ARCHIVE_DIR, name))
+    log("GOG Automatic Downloader %s listening on port %d%s" % (VERSION, PORT, "" if PASSWORD else " (no password set)"))
+    if not find_7z():
+        log("WARNING: 7z not found; archives cannot be made")
+    threading.Thread(target=scheduler, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

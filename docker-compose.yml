@@ -1,0 +1,41 @@
+# GOG Automatic Downloader with Docker (any Linux PC, Raspberry Pi, Synology, Unraid, etc.)
+#
+#   1. Save this file in a new folder, e.g. ~/gog-downloader/docker-compose.yml
+#   2. Change GOGA_PASSWORD and the games folder path below.
+#   3. In that folder run:   docker compose up -d
+#   4. Open http://<this-computer's-ip>:8765
+#
+# Update by hand:   docker compose pull && docker compose up -d
+# Or let it update itself: remove the # in front of the "watchtower" section below.
+services:
+  gog-automatic-downloader:
+    image: ghcr.io/seanwithanai/gog-automatic-downloader:latest
+    container_name: gog-automatic-downloader
+    restart: unless-stopped
+    ports:
+      - "8765:8765"                    # change the first 8765 if that port is taken
+    environment:
+      TZ: America/Chicago              # your time zone
+      GOGA_PASSWORD: "change-this-password"
+    volumes:
+      - gog-config:/config             # settings, GOG sign-in, log
+      - gog-staging:/staging           # temporary downloads
+      - ./games:/archive               # the finished 7z files; run once:  sudo chown 568:568 ./games
+
+  # Optional automatic updates. Checks once a day and updates ONLY this app.
+  # (Watchtower needs access to Docker itself, which is what the docker.sock line gives it.)
+  # watchtower:
+  #   image: nickfedor/watchtower
+  #   container_name: gog-downloader-watchtower
+  #   restart: unless-stopped
+  #   environment:
+  #     TZ: America/Chicago
+  #     WATCHTOWER_CLEANUP: "true"       # delete the old image after updating
+  #     WATCHTOWER_SCHEDULE: "0 0 5 * * *"   # every day at 5:00 AM
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock
+  #   command: gog-automatic-downloader
+
+volumes:
+  gog-config:
+  gog-staging:
